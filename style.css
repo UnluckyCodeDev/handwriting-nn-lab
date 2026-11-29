@@ -69,7 +69,35 @@ body {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  margin-bottom: 10px;
+}
+
+.size-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   margin-bottom: 12px;
+  padding: 6px 10px;
+  background: var(--panel);
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+}
+
+.size-label {
+  font-size: 0.82rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.size-label strong {
+  color: var(--text);
+}
+
+#brushSize {
+  flex: 1;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 button {

@@ -1,6 +1,12 @@
 const drawCanvas = document.getElementById("drawCanvas");
 const ctx = drawCanvas.getContext("2d");
 
+// Offscreen canvas holding pure ink/eraser strokes so the live reticle never bakes into the drawing
+const inkCanvas = document.createElement("canvas");
+inkCanvas.width = drawCanvas.width;
+inkCanvas.height = drawCanvas.height;
+const inkCtx = inkCanvas.getContext("2d");
+
 const previewCanvas = document.getElementById("previewCanvas");
 const previewCtx = previewCanvas.getContext("2d");
 
@@ -8,6 +14,8 @@ const netCanvas = document.getElementById("netCanvas");
 const netCtx = netCanvas.getContext("2d");
 
 const toolButtons = document.querySelectorAll(".tool-btn");
+const brushSizeInput = document.getElementById("brushSize");
+const brushSizeValue = document.getElementById("brushSizeValue");
 const clearBtn = document.getElementById("clearBtn");
 const submitBtn = document.getElementById("submitBtn");
 const prevStepBtn = document.getElementById("prevStepBtn");
@@ -22,23 +30,60 @@ const GRID_SIZE = 16;
 const TOTAL_STEPS = 4;
 
 const TOOL_CONFIG = {
-  pen: { size: 10, alpha: 1.0, composite: "source-over" },
-  marker: { size: 18, alpha: 0.65, composite: "source-over" },
-  eraser: { size: 24, alpha: 1.0, composite: "destination-out" },
+  pen: { sizeScale: 1.0, alpha: 1.0, composite: "source-over" },
+  marker: { sizeScale: 1.75, alpha: 0.65, composite: "source-over" },
+  eraser: { sizeScale: 2.2, alpha: 1.0, composite: "destination-out" },
 };
 
 let currentTool = "pen";
+let baseBrushSize = Number(brushSizeInput.value) || 10;
 let isDrawing = false;
 let strokeCount = 0;
 let lastPointerType = "none";
 let lastPoint = null;
+let hoverPoint = null;
+let hoverPressure = 0.5;
 let modelData = null;
 
 let lastRun = null;
 let currentStep = 0;
 
-ctx.lineCap = "round";
-ctx.lineJoin = "round";
+inkCtx.lineCap = "round";
+inkCtx.lineJoin = "round";
+
+function getEffectiveBrushSize(pointerType, pressure) {
+  const cfg = TOOL_CONFIG[currentTool];
+  const base = Math.max(2, baseBrushSize * cfg.sizeScale);
+
+  // Real stylus pressure scaling when pressure > 0 is reported
+  if (pointerType === "pen" && typeof pressure === "number" && pressure > 0) {
+    const clamped = Math.max(0.05, Math.min(1, pressure));
+    const pressureFactor = 0.45 + clamped * 1.35; // ~0.5x light to ~1.8x firm press
+    return base * pressureFactor;
+  }
+
+  return base;
+}
+
+function redrawDisplayCanvas() {
+  ctx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+  ctx.drawImage(inkCanvas, 0, 0);
+
+  if (hoverPoint) {
+    const radius = getEffectiveBrushSize(lastPointerType, hoverPressure) / 2;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(hoverPoint.x, hoverPoint.y, Math.max(1.5, radius), 0, Math.PI * 2);
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle =
+      currentTool === "eraser" ? "rgba(239, 68, 68, 0.9)" : "rgba(2, 132, 199, 0.9)";
+    ctx.fillStyle =
+      currentTool === "eraser" ? "rgba(248, 113, 113, 0.12)" : "rgba(56, 189, 248, 0.12)";
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+}
 
 async function loadModel() {
   try {
@@ -54,14 +99,12 @@ async function loadModel() {
   }
 }
 
-function applyToolStyle(pointerType) {
+function applyInkStyle(pointerType, pressure) {
   const cfg = TOOL_CONFIG[currentTool];
-  ctx.globalCompositeOperation = cfg.composite;
-  ctx.globalAlpha = cfg.alpha;
-  ctx.strokeStyle = "#0f172a";
-
-  const pressureScale = pointerType === "pen" ? 1.15 : 1.0;
-  ctx.lineWidth = cfg.size * pressureScale;
+  inkCtx.globalCompositeOperation = cfg.composite;
+  inkCtx.globalAlpha = cfg.alpha;
+  inkCtx.strokeStyle = "#0f172a";
+  inkCtx.lineWidth = getEffectiveBrushSize(pointerType, pressure);
 }
 
 function getCanvasCoords(event) {
@@ -96,11 +139,11 @@ function resetVisualizer() {
 }
 
 function clearCanvas() {
-  ctx.save();
-  ctx.globalCompositeOperation = "source-over";
-  ctx.globalAlpha = 1.0;
-  ctx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
-  ctx.restore();
+  inkCtx.save();
+  inkCtx.globalCompositeOperation = "source-over";
+  inkCtx.globalAlpha = 1.0;
+  inkCtx.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
+  inkCtx.restore();
 
   previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
   strokeCount = 0;
@@ -108,16 +151,24 @@ function clearCanvas() {
   lastPoint = null;
   updateMeta();
   resetVisualizer();
+  redrawDisplayCanvas();
 
   guessOutput.innerHTML =
     'Canvas cleared. Draw a single digit (<strong>0–9</strong>) and tap <strong>Submit</strong>.';
 }
+
+brushSizeInput.addEventListener("input", () => {
+  baseBrushSize = Number(brushSizeInput.value) || 10;
+  brushSizeValue.textContent = `${baseBrushSize}px`;
+  redrawDisplayCanvas();
+});
 
 toolButtons.forEach((btn) => {
   btn.addEventListener("click", () => {
     toolButtons.forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     currentTool = btn.dataset.tool;
+    redrawDisplayCanvas();
   });
 });
 
@@ -127,65 +178,93 @@ drawCanvas.addEventListener("pointerdown", (event) => {
 
   isDrawing = true;
   lastPointerType = event.pointerType || "unknown";
+  hoverPressure = event.pressure > 0 ? event.pressure : 0.5;
   strokeCount += 1;
   updateMeta();
 
-  applyToolStyle(event.pointerType);
+  applyInkStyle(event.pointerType, event.pressure);
   lastPoint = getCanvasCoords(event);
+  hoverPoint = lastPoint;
 
-  ctx.beginPath();
-  ctx.arc(lastPoint.x, lastPoint.y, ctx.lineWidth / 2, 0, Math.PI * 2);
+  inkCtx.beginPath();
+  inkCtx.arc(lastPoint.x, lastPoint.y, inkCtx.lineWidth / 2, 0, Math.PI * 2);
   if (currentTool === "eraser") {
-    ctx.save();
-    ctx.globalCompositeOperation = "destination-out";
-    ctx.globalAlpha = 1;
-    ctx.fill();
-    ctx.restore();
+    inkCtx.save();
+    inkCtx.globalCompositeOperation = "destination-out";
+    inkCtx.globalAlpha = 1;
+    inkCtx.fill();
+    inkCtx.restore();
   } else {
-    ctx.save();
-    ctx.globalAlpha = TOOL_CONFIG[currentTool].alpha;
-    ctx.fillStyle = "#0f172a";
-    ctx.fill();
-    ctx.restore();
+    inkCtx.save();
+    inkCtx.globalAlpha = TOOL_CONFIG[currentTool].alpha;
+    inkCtx.fillStyle = "#0f172a";
+    inkCtx.fill();
+    inkCtx.restore();
   }
+
+  redrawDisplayCanvas();
 });
 
 drawCanvas.addEventListener("pointermove", (event) => {
-  if (!isDrawing) return;
-  event.preventDefault();
-
   const pt = getCanvasCoords(event);
-  applyToolStyle(event.pointerType);
+  if (event.pointerType) {
+    lastPointerType = event.pointerType;
+  }
+  if (event.pressure > 0) {
+    hoverPressure = event.pressure;
+  }
+  hoverPoint = pt;
 
-  ctx.beginPath();
-  ctx.moveTo(lastPoint.x, lastPoint.y);
-  ctx.lineTo(pt.x, pt.y);
-  ctx.stroke();
+  if (!isDrawing) {
+    redrawDisplayCanvas();
+    return;
+  }
+
+  event.preventDefault();
+  applyInkStyle(event.pointerType, event.pressure);
+
+  inkCtx.beginPath();
+  inkCtx.moveTo(lastPoint.x, lastPoint.y);
+  inkCtx.lineTo(pt.x, pt.y);
+  inkCtx.stroke();
 
   lastPoint = pt;
+  redrawDisplayCanvas();
 });
 
 function stopDrawing(event) {
-  if (!isDrawing) return;
-  isDrawing = false;
-  lastPoint = null;
   if (event && drawCanvas.hasPointerCapture(event.pointerId)) {
     drawCanvas.releasePointerCapture(event.pointerId);
   }
+  if (!isDrawing) return;
+  isDrawing = false;
+  lastPoint = null;
+
+  // Hide reticle on touch release so a static circle doesn't stay stuck on mobile
+  if (event && event.pointerType === "touch") {
+    hoverPoint = null;
+  }
+  redrawDisplayCanvas();
 }
 
 drawCanvas.addEventListener("pointerup", stopDrawing);
 drawCanvas.addEventListener("pointercancel", stopDrawing);
+drawCanvas.addEventListener("pointerleave", () => {
+  if (!isDrawing) {
+    hoverPoint = null;
+    redrawDisplayCanvas();
+  }
+});
 
-// Extract 16x16 grid with bounding-box scaling + center-of-mass alignment like MNIST
+// Extract 16x16 grid from pure inkCanvas with bounding-box scaling + center-of-mass alignment
 function extractNormalized16x16() {
   const temp = document.createElement("canvas");
-  temp.width = drawCanvas.width;
-  temp.height = drawCanvas.height;
+  temp.width = inkCanvas.width;
+  temp.height = inkCanvas.height;
   const tCtx = temp.getContext("2d");
   tCtx.fillStyle = "#ffffff";
   tCtx.fillRect(0, 0, temp.width, temp.height);
-  tCtx.drawImage(drawCanvas, 0, 0);
+  tCtx.drawImage(inkCanvas, 0, 0);
 
   const w = temp.width;
   const h = temp.height;
@@ -222,7 +301,6 @@ function extractNormalized16x16() {
   const boxW = Math.max(1, maxX - minX + 1);
   const boxH = Math.max(1, maxY - minY + 1);
 
-  // Fit into 12x12 inside 16x16 so there's room for center-of-mass shifting
   const scaled = document.createElement("canvas");
   scaled.width = GRID_SIZE;
   scaled.height = GRID_SIZE;
@@ -251,7 +329,6 @@ function extractNormalized16x16() {
       const idx = (y * GRID_SIZE + x) * 4;
       const lum =
         (0.299 * rawData[idx] + 0.587 * rawData[idx + 1] + 0.114 * rawData[idx + 2]) / 255;
-      // Lift subtle anti-aliased strokes slightly so thin lines stay legible
       const darkness = Math.max(0, Math.min(1, Math.pow(1 - lum, 0.78)));
       const pIdx = y * GRID_SIZE + x;
       rawGrid[pIdx] = darkness;
@@ -262,7 +339,6 @@ function extractNormalized16x16() {
     }
   }
 
-  // Shift so center of mass sits near center of 16x16 (7.5, 7.5)
   const centeredGrid = new Array(GRID_SIZE * GRID_SIZE).fill(0);
   if (totalMass > 0) {
     const cx = weightedX / totalMass;
@@ -281,7 +357,6 @@ function extractNormalized16x16() {
     }
   }
 
-  // Normalize peak pixel brightness to [0, 1] matching train.py
   const peak = Math.max(...centeredGrid, 0);
   let inkSum = 0;
   const grid = centeredGrid.map((v) => {
@@ -290,7 +365,6 @@ function extractNormalized16x16() {
     return norm;
   });
 
-  // Render preview
   previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
   const cellW = previewCanvas.width / GRID_SIZE;
   const cellH = previewCanvas.height / GRID_SIZE;
@@ -318,7 +392,6 @@ function softmax(logits) {
   return exps.map((v) => v / sum);
 }
 
-// 256 -> 64 (ReLU) -> 32 (ReLU) -> 10 (Softmax)
 function predictForward(x, weights) {
   const { W1, b1, W2, b2, W3, b3, labels } = weights;
   const h1Dim = b1.length;
@@ -370,7 +443,6 @@ function classifyWithDoodleGuard(inkSum, forwardResult) {
   const top2 = ranked[1];
   const margin = top1.prob - top2.prob;
 
-  // Scaled for 16x16 grid (256 cells)
   if (inkSum < 4.5 || inkSum > 130) {
     return {
       isDoodle: true,
@@ -437,7 +509,6 @@ function drawNetworkFlow(run, step) {
     y: 18 + (m / (probs.length - 1 || 1)) * (h - 36),
   }));
 
-  // Draw stronger h2 -> output connections
   const outEdgeScale = step >= 3 ? 1 : 0.22;
   for (let k = 0; k < a2.length; k++) {
     if (a2[k] <= 0) continue;
@@ -457,7 +528,6 @@ function drawNetworkFlow(run, step) {
     }
   }
 
-  // Input 16x16 mini grid
   const gridSize = 52;
   const cell = gridSize / GRID_SIZE;
   const gridTop = (h - gridSize) / 2;
@@ -472,7 +542,6 @@ function drawNetworkFlow(run, step) {
     }
   }
 
-  // Hidden Layer 1 (64)
   const maxA1 = Math.max(...a1, 0.001);
   h1Coords.forEach((pt, j) => {
     const active = a1[j] > 0;
@@ -487,7 +556,6 @@ function drawNetworkFlow(run, step) {
     netCtx.fill();
   });
 
-  // Hidden Layer 2 (32)
   h2Coords.forEach((pt, k) => {
     const active = a2[k] > 0;
     const norm = active ? Math.min(1, a2[k] / maxA2) : 0;
@@ -501,7 +569,6 @@ function drawNetworkFlow(run, step) {
     netCtx.fill();
   });
 
-  // Output (10)
   outCoords.forEach((pt, m) => {
     const p = probs[m];
     netCtx.beginPath();
@@ -607,7 +674,6 @@ function renderMathStep(run, step) {
     return;
   }
 
-  // Step 4: Output logits & Softmax
   const top3Logits = ranked
     .slice(0, 3)
     .map((item) => {
