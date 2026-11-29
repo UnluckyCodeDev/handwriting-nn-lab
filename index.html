@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Handwriting NN Lab — Phase 1</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="app">
+    <header class="app-header">
+      <h1>Handwriting NN Lab</h1>
+      <p class="subtitle">Phase 1: Drawing Canvas &amp; Input Pipeline (Single Character / Digit Scope)</p>
+    </header>
+
+    <section class="workspace">
+      <div class="canvas-card">
+        <div class="toolbar" role="toolbar" aria-label="Drawing tools">
+          <button type="button" class="tool-btn active" data-tool="pen">Pen</button>
+          <button type="button" class="tool-btn" data-tool="marker">Marker</button>
+          <button type="button" class="tool-btn" data-tool="eraser">Eraser</button>
+          <button type="button" id="clearBtn" class="action-btn secondary">Clear</button>
+        </div>
+
+        <div class="canvas-wrapper">
+          <canvas id="drawCanvas" width="320" height="320"></canvas>
+        </div>
+
+        <div class="footer-controls">
+          <span id="strokeMeta" class="meta-text">Strokes: 0 · Input type: none</span>
+          <button type="button" id="submitBtn" class="action-btn primary">Submit</button>
+        </div>
+      </div>
+
+      <aside class="inspector-card">
+        <h2>AI Guess &amp; Process Preview</h2>
+        <div id="guessOutput" class="guess-box">
+          Draw a single letter or number, then tap <strong>Submit</strong>.
+        </div>
+        <p id="statusNote" class="status-note">
+          Phase 1 active: Placeholder response before connecting trained weights in Phase 2.
+        </p>
+
+        <div class="preview-block">
+          <h3>Normalized Grid Preview (8×8)</h3>
+          <canvas id="previewCanvas" width="128" height="128" aria-label="Normalized 8x8 preview"></canvas>
+        </div>
+      </aside>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
