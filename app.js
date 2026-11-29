@@ -1,7 +1,6 @@
 const drawCanvas = document.getElementById("drawCanvas");
 const ctx = drawCanvas.getContext("2d");
 
-// Offscreen canvas holding pure ink/eraser strokes so the live reticle never bakes into the drawing
 const inkCanvas = document.createElement("canvas");
 inkCanvas.width = drawCanvas.width;
 inkCanvas.height = drawCanvas.height;
@@ -13,30 +12,51 @@ const previewCtx = previewCanvas.getContext("2d");
 const netCanvas = document.getElementById("netCanvas");
 const netCtx = netCanvas.getContext("2d");
 
-const toolButtons = document.querySelectorAll(".tool-btn");
+const colorButtons = document.querySelectorAll(".swatch");
 const brushSizeInput = document.getElementById("brushSize");
 const brushSizeValue = document.getElementById("brushSizeValue");
+const toolSelect = document.getElementById("toolSelect");
 const clearBtn = document.getElementById("clearBtn");
 const submitBtn = document.getElementById("submitBtn");
-const prevStepBtn = document.getElementById("prevStepBtn");
-const nextStepBtn = document.getElementById("nextStepBtn");
-const stepIndicator = document.getElementById("stepIndicator");
+const replayAnimBtn = document.getElementById("replayAnimBtn");
 const guessOutput = document.getElementById("guessOutput");
 const strokeMeta = document.getElementById("strokeMeta");
+const activeZoneNote = document.getElementById("activeZoneNote");
 const probBars = document.getElementById("probBars");
-const mathStepBox = document.getElementById("mathStepBox");
+const mathAllSteps = document.getElementById("mathAllSteps");
+const thinkingStatus = document.getElementById("thinkingStatus");
 
 const GRID_SIZE = 16;
-const TOTAL_STEPS = 4;
 
-const TOOL_CONFIG = {
-  pen: { sizeScale: 1.0, alpha: 1.0, composite: "source-over" },
-  marker: { sizeScale: 1.75, alpha: 0.65, composite: "source-over" },
-  eraser: { sizeScale: 2.2, alpha: 1.0, composite: "destination-out" },
+// Wide canvas (560x340) with a centered 340x340 active square (x: 110..450, y: 0..340)
+const ACTIVE_SIZE = Math.min(drawCanvas.width, drawCanvas.height); // 340
+const ACTIVE_X = (drawCanvas.width - ACTIVE_SIZE) / 2; // 110
+const ACTIVE_Y = (drawCanvas.height - ACTIVE_SIZE) / 2; // 0
+
+const TOOL_PRESETS = {
+  pen: {
+    sizeScale: 1.0,
+    alpha: 1.0,
+    composite: "source-over",
+    pressureSensitive: false,
+  },
+  brush: {
+    sizeScale: 1.2,
+    alpha: 0.92,
+    composite: "source-over",
+    pressureSensitive: true,
+  },
+  eraser: {
+    sizeScale: 1.9,
+    alpha: 1.0,
+    composite: "destination-out",
+    pressureSensitive: false,
+  },
 };
 
-let currentTool = "pen";
-let baseBrushSize = Number(brushSizeInput.value) || 10;
+let currentTool = toolSelect.value || "pen";
+let currentColor = "#0f172a";
+let baseBrushSize = Number(brushSizeInput.value) || 12;
 let isDrawing = false;
 let strokeCount = 0;
 let lastPointerType = "none";
@@ -46,39 +66,75 @@ let hoverPressure = 0.5;
 let modelData = null;
 
 let lastRun = null;
-let currentStep = 0;
+let animFrameId = null;
 
 inkCtx.lineCap = "round";
 inkCtx.lineJoin = "round";
 
-function getEffectiveBrushSize(pointerType, pressure) {
-  const cfg = TOOL_CONFIG[currentTool];
-  const base = Math.max(2, baseBrushSize * cfg.sizeScale);
-
-  // Real stylus pressure scaling when pressure > 0 is reported
-  if (pointerType === "pen" && typeof pressure === "number" && pressure > 0) {
-    const clamped = Math.max(0.05, Math.min(1, pressure));
-    const pressureFactor = 0.45 + clamped * 1.35; // ~0.5x light to ~1.8x firm press
-    return base * pressureFactor;
+function renderLatex(texString) {
+  if (window.katex && typeof window.katex.renderToString === "function") {
+    try {
+      return window.katex.renderToString(texString, { throwOnError: false });
+    } catch (_) {
+      return texString;
+    }
   }
+  return texString;
+}
 
+function renderInlineMath(htmlString) {
+  if (!window.katex || typeof window.katex.renderToString !== "function") {
+    return htmlString;
+  }
+  return htmlString.replace(/\$([^$\n]+?)\$/g, (_, tex) => {
+    try {
+      return `<span class="inline-math">${window.katex.renderToString(tex, { throwOnError: false })}</span>`;
+    } catch (_) {
+      return `$${tex}$`;
+    }
+  });
+}
+
+function getEffectiveBrushSize(pointerType, pressure) {
+  const preset = TOOL_PRESETS[currentTool];
+  const base = Math.max(2, baseBrushSize * preset.sizeScale);
+
+  if (preset.pressureSensitive && pointerType === "pen" && typeof pressure === "number" && pressure > 0) {
+    const clamped = Math.max(0.05, Math.min(1, pressure));
+    return base * (0.4 + clamped * 1.5);
+  }
   return base;
 }
 
 function redrawDisplayCanvas() {
   ctx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, drawCanvas.width, drawCanvas.height);
+
   ctx.drawImage(inkCanvas, 0, 0);
+
+  ctx.save();
+  ctx.fillStyle = "rgba(15, 23, 42, 0.22)";
+  ctx.fillRect(0, 0, ACTIVE_X, drawCanvas.height);
+  ctx.fillRect(ACTIVE_X + ACTIVE_SIZE, 0, drawCanvas.width - (ACTIVE_X + ACTIVE_SIZE), drawCanvas.height);
+
+  ctx.setLineDash([6, 5]);
+  ctx.strokeStyle = "rgba(2, 132, 199, 0.75)";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(ACTIVE_X + 0.75, ACTIVE_Y + 0.75, ACTIVE_SIZE - 1.5, ACTIVE_SIZE - 1.5);
+  ctx.restore();
 
   if (hoverPoint) {
     const radius = getEffectiveBrushSize(lastPointerType, hoverPressure) / 2;
     ctx.save();
     ctx.beginPath();
-    ctx.arc(hoverPoint.x, hoverPoint.y, Math.max(1.5, radius), 0, Math.PI * 2);
+    ctx.arc(hoverPoint.x, hoverPoint.y, Math.max(2, radius), 0, Math.PI * 2);
     ctx.lineWidth = 1.5;
     ctx.strokeStyle =
-      currentTool === "eraser" ? "rgba(239, 68, 68, 0.9)" : "rgba(2, 132, 199, 0.9)";
+      currentTool === "eraser" ? "rgba(220, 38, 38, 0.9)" : "rgba(2, 132, 199, 0.9)";
     ctx.fillStyle =
-      currentTool === "eraser" ? "rgba(248, 113, 113, 0.12)" : "rgba(56, 189, 248, 0.12)";
+      currentTool === "eraser" ? "rgba(248, 113, 113, 0.14)" : "rgba(56, 189, 248, 0.12)";
     ctx.fill();
     ctx.stroke();
     ctx.restore();
@@ -91,19 +147,19 @@ async function loadModel() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     modelData = await res.json();
     guessOutput.innerHTML =
-      '16×16 model loaded! Draw a single digit (<strong>0–9</strong>) and tap <strong>Submit</strong>.';
+      'Model ready — draw a digit (<strong>0–9</strong>) in the center square and click <strong>Submit</strong>.';
   } catch (err) {
     console.error("Failed to load model/weights.json:", err);
     guessOutput.innerHTML =
-      '<strong>Model not loaded:</strong> Make sure <code>model/weights.json</code> exists and is served over HTTP/GitHub Pages.';
+      '<strong>Model not loaded:</strong> Make sure <code>model/weights.json</code> is served over HTTP or GitHub Pages.';
   }
 }
 
 function applyInkStyle(pointerType, pressure) {
-  const cfg = TOOL_CONFIG[currentTool];
-  inkCtx.globalCompositeOperation = cfg.composite;
-  inkCtx.globalAlpha = cfg.alpha;
-  inkCtx.strokeStyle = "#0f172a";
+  const preset = TOOL_PRESETS[currentTool];
+  inkCtx.globalCompositeOperation = preset.composite;
+  inkCtx.globalAlpha = preset.alpha;
+  inkCtx.strokeStyle = currentColor;
   inkCtx.lineWidth = getEffectiveBrushSize(pointerType, pressure);
 }
 
@@ -118,21 +174,27 @@ function getCanvasCoords(event) {
 }
 
 function updateMeta() {
-  strokeMeta.textContent = `Strokes: ${strokeCount} · Input type: ${lastPointerType}`;
+  strokeMeta.textContent = `Strokes: ${strokeCount} · Input: ${lastPointerType}`;
 }
 
-function resetVisualizer() {
+function cancelAnimation() {
+  if (animFrameId !== null) {
+    cancelAnimationFrame(animFrameId);
+    animFrameId = null;
+  }
+}
+
+function resetInspector() {
+  cancelAnimation();
   lastRun = null;
-  currentStep = 0;
-  prevStepBtn.disabled = true;
-  nextStepBtn.disabled = true;
-  stepIndicator.textContent = `Step 0 / ${TOTAL_STEPS}`;
+  replayAnimBtn.disabled = true;
+  activeZoneNote.textContent = `Active zone: center ${ACTIVE_SIZE}×${ACTIVE_SIZE} square`;
   guessOutput.classList.remove("doodle");
-  probBars.innerHTML = '<span class="muted-small">Submit a drawing to see Softmax scores.</span>';
-  mathStepBox.innerHTML = `
-    <div class="math-title">Waiting for input</div>
-    <p class="muted-small">
-      Draw a single digit (0–9) and click <strong>Submit</strong> to step through the math.
+  thinkingStatus.textContent = "Idle — draw in the center square and click Submit.";
+  probBars.innerHTML = '<span class="muted-copy">No prediction yet.</span>';
+  mathAllSteps.innerHTML = `
+    <p class="muted-copy">
+      Submit a single digit (<strong>0–9</strong>) to view all four steps with LaTeX formulas and code.
     </p>
   `;
   netCtx.clearRect(0, 0, netCanvas.width, netCanvas.height);
@@ -150,26 +212,36 @@ function clearCanvas() {
   lastPointerType = "none";
   lastPoint = null;
   updateMeta();
-  resetVisualizer();
+  resetInspector();
   redrawDisplayCanvas();
 
   guessOutput.innerHTML =
-    'Canvas cleared. Draw a single digit (<strong>0–9</strong>) and tap <strong>Submit</strong>.';
+    'Cleared. Draw a single digit (<strong>0–9</strong>) in the center square and click <strong>Submit</strong>.';
 }
 
+colorButtons.forEach((btn) => {
+  btn.addEventListener("click", () => {
+    colorButtons.forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    currentColor = btn.dataset.color;
+
+    if (currentTool === "eraser") {
+      currentTool = "pen";
+      toolSelect.value = "pen";
+    }
+    redrawDisplayCanvas();
+  });
+});
+
 brushSizeInput.addEventListener("input", () => {
-  baseBrushSize = Number(brushSizeInput.value) || 10;
+  baseBrushSize = Number(brushSizeInput.value) || 12;
   brushSizeValue.textContent = `${baseBrushSize}px`;
   redrawDisplayCanvas();
 });
 
-toolButtons.forEach((btn) => {
-  btn.addEventListener("click", () => {
-    toolButtons.forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    currentTool = btn.dataset.tool;
-    redrawDisplayCanvas();
-  });
+toolSelect.addEventListener("change", () => {
+  currentTool = toolSelect.value;
+  redrawDisplayCanvas();
 });
 
 drawCanvas.addEventListener("pointerdown", (event) => {
@@ -196,8 +268,8 @@ drawCanvas.addEventListener("pointerdown", (event) => {
     inkCtx.restore();
   } else {
     inkCtx.save();
-    inkCtx.globalAlpha = TOOL_CONFIG[currentTool].alpha;
-    inkCtx.fillStyle = "#0f172a";
+    inkCtx.globalAlpha = TOOL_PRESETS[currentTool].alpha;
+    inkCtx.fillStyle = currentColor;
     inkCtx.fill();
     inkCtx.restore();
   }
@@ -240,7 +312,6 @@ function stopDrawing(event) {
   isDrawing = false;
   lastPoint = null;
 
-  // Hide reticle on touch release so a static circle doesn't stay stuck on mobile
   if (event && event.pointerType === "touch") {
     hoverPoint = null;
   }
@@ -256,19 +327,28 @@ drawCanvas.addEventListener("pointerleave", () => {
   }
 });
 
-// Extract 16x16 grid from pure inkCanvas with bounding-box scaling + center-of-mass alignment
-function extractNormalized16x16() {
-  const temp = document.createElement("canvas");
-  temp.width = inkCanvas.width;
-  temp.height = inkCanvas.height;
-  const tCtx = temp.getContext("2d");
-  tCtx.fillStyle = "#ffffff";
-  tCtx.fillRect(0, 0, temp.width, temp.height);
-  tCtx.drawImage(inkCanvas, 0, 0);
+function extractCenteredSquare16x16() {
+  const squareTemp = document.createElement("canvas");
+  squareTemp.width = ACTIVE_SIZE;
+  squareTemp.height = ACTIVE_SIZE;
+  const sqCtx = squareTemp.getContext("2d");
+  sqCtx.fillStyle = "#ffffff";
+  sqCtx.fillRect(0, 0, ACTIVE_SIZE, ACTIVE_SIZE);
+  sqCtx.drawImage(
+    inkCanvas,
+    ACTIVE_X,
+    ACTIVE_Y,
+    ACTIVE_SIZE,
+    ACTIVE_SIZE,
+    0,
+    0,
+    ACTIVE_SIZE,
+    ACTIVE_SIZE
+  );
 
-  const w = temp.width;
-  const h = temp.height;
-  const data = tCtx.getImageData(0, 0, w, h).data;
+  const w = squareTemp.width;
+  const h = squareTemp.height;
+  const data = sqCtx.getImageData(0, 0, w, h).data;
 
   let minX = w;
   let minY = h;
@@ -279,7 +359,7 @@ function extractNormalized16x16() {
     for (let x = 0; x < w; x++) {
       const idx = (y * w + x) * 4;
       const lum = (0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2]) / 255;
-      if (lum < 0.85) {
+      if (lum < 0.86) {
         if (x < minX) minX = x;
         if (y < minY) minY = y;
         if (x > maxX) maxX = x;
@@ -292,7 +372,7 @@ function extractNormalized16x16() {
     return { grid: new Array(GRID_SIZE * GRID_SIZE).fill(0), inkSum: 0 };
   }
 
-  const pad = 14;
+  const pad = 16;
   minX = Math.max(0, minX - pad);
   minY = Math.max(0, minY - pad);
   maxX = Math.min(w - 1, maxX + pad);
@@ -315,7 +395,7 @@ function extractNormalized16x16() {
   const startX = (GRID_SIZE - drawW) / 2;
   const startY = (GRID_SIZE - drawH) / 2;
 
-  sCtx.drawImage(temp, minX, minY, boxW, boxH, startX, startY, drawW, drawH);
+  sCtx.drawImage(squareTemp, minX, minY, boxW, boxH, startX, startY, drawW, drawH);
 
   const rawData = sCtx.getImageData(0, 0, GRID_SIZE, GRID_SIZE).data;
   const rawGrid = new Array(GRID_SIZE * GRID_SIZE).fill(0);
@@ -446,14 +526,14 @@ function classifyWithDoodleGuard(inkSum, forwardResult) {
   if (inkSum < 4.5 || inkSum > 130) {
     return {
       isDoodle: true,
-      reason: `Ink coverage (${inkSum.toFixed(1)}) looks like a scribble or doodle rather than a single digit.`,
+      reason: `Ink mass (${inkSum.toFixed(1)}) looks like a scribble or doodle rather than a digit.`,
     };
   }
 
   if (top1.prob < 0.6 || margin < 0.22) {
     return {
       isDoodle: true,
-      reason: `Low confidence (${(top1.prob * 100).toFixed(1)}%) or close runner-up ("${top2.label}" at ${(top2.prob * 100).toFixed(1)}%).`,
+      reason: `Uncertain shape (${(top1.prob * 100).toFixed(1)}% top, ${(margin * 100).toFixed(1)}% margin over "${top2.label}").`,
     };
   }
 
@@ -478,7 +558,13 @@ function renderProbBars(probs, labels, topLabel, isDoodle) {
   });
 }
 
-function drawNetworkFlow(run, step) {
+function evenlySpacedY(count, topPad, bottomPad, height) {
+  if (count <= 1) return [height / 2];
+  const usable = height - topPad - bottomPad;
+  return Array.from({ length: count }, (_, idx) => topPad + (idx / (count - 1)) * usable);
+}
+
+function drawNetworkScene(run, waveProgress = 1) {
   const w = netCanvas.width;
   const h = netCanvas.height;
   netCtx.clearRect(0, 0, w, h);
@@ -486,238 +572,258 @@ function drawNetworkFlow(run, step) {
   if (!run || !modelData) return;
 
   const { x, a1, a2, probs } = run;
-  const { W3, labels } = modelData;
+  const { W1, W2, W3, labels } = modelData;
+
+  const inputCenterX = 38;
+  const h1X = 132;
+  const h2X = 214;
+  const outX = 294;
+
+  const h1Ys = evenlySpacedY(a1.length, 20, 12, h);
+  const h2Ys = evenlySpacedY(a2.length, 24, 16, h);
+  const outYs = evenlySpacedY(probs.length, 26, 18, h);
+
+  const maxA1 = Math.max(...a1, 0.001);
   const maxA2 = Math.max(...a2, 0.001);
 
-  const inputX = 44;
-  const h1X = w * 0.36;
-  const h2X = w * 0.62;
-  const outX = w - 62;
+  const g1 = Math.max(0, Math.min(1, waveProgress * 3));
+  for (let i = 0; i < x.length; i += 4) {
+    if (x[i] < 0.35) continue;
+    const row = Math.floor(i / GRID_SIZE);
+    const col = i % GRID_SIZE;
+    const ix = inputCenterX - 20 + (col / (GRID_SIZE - 1)) * 40;
+    const iy = h / 2 - 20 + (row / (GRID_SIZE - 1)) * 40;
 
-  const h1Coords = Array.from({ length: a1.length }, (_, j) => ({
-    x: h1X,
-    y: 12 + (j / (a1.length - 1 || 1)) * (h - 24),
-  }));
-
-  const h2Coords = Array.from({ length: a2.length }, (_, k) => ({
-    x: h2X,
-    y: 16 + (k / (a2.length - 1 || 1)) * (h - 32),
-  }));
-
-  const outCoords = Array.from({ length: probs.length }, (_, m) => ({
-    x: outX,
-    y: 18 + (m / (probs.length - 1 || 1)) * (h - 36),
-  }));
-
-  const outEdgeScale = step >= 3 ? 1 : 0.22;
-  for (let k = 0; k < a2.length; k++) {
-    if (a2[k] <= 0) continue;
-    for (let m = 0; m < probs.length; m++) {
-      const weight = W3[k][m];
-      const strength = Math.abs(weight) * (a2[k] / maxA2);
-      if (strength < 0.14) continue;
+    for (let j = 0; j < a1.length; j += 2) {
+      const wVal = W1[i][j];
+      const s = Math.abs(wVal) * x[i] * (a1[j] / maxA1);
+      if (s < 0.16) continue;
       netCtx.strokeStyle =
-        weight >= 0
-          ? `rgba(56, 189, 248, ${Math.min(0.65, strength * 0.55) * outEdgeScale})`
-          : `rgba(248, 113, 113, ${Math.min(0.55, strength * 0.45) * outEdgeScale})`;
-      netCtx.lineWidth = Math.min(2.4, strength * 1.9);
+        wVal >= 0
+          ? `rgba(56, 189, 248, ${Math.min(0.45, s * 0.38) * g1})`
+          : `rgba(248, 81, 73, ${Math.min(0.32, s * 0.25) * g1})`;
+      netCtx.lineWidth = Math.min(1.5, s * 1.1);
       netCtx.beginPath();
-      netCtx.moveTo(h2Coords[k].x, h2Coords[k].y);
-      netCtx.lineTo(outCoords[m].x, outCoords[m].y);
+      netCtx.moveTo(ix, iy);
+      netCtx.lineTo(h1X, h1Ys[j]);
       netCtx.stroke();
     }
   }
 
-  const gridSize = 52;
-  const cell = gridSize / GRID_SIZE;
-  const gridTop = (h - gridSize) / 2;
-  for (let r = 0; r < GRID_SIZE; r++) {
-    for (let c = 0; c < GRID_SIZE; c++) {
-      const val = x[r * GRID_SIZE + c];
-      netCtx.fillStyle =
-        step === 1
-          ? `rgba(56, 189, 248, ${0.12 + val * 0.88})`
-          : `rgba(226, 232, 240, ${0.1 + val * 0.9})`;
-      netCtx.fillRect(inputX - gridSize / 2 + c * cell, gridTop + r * cell, cell - 0.3, cell - 0.3);
+  const g2 = Math.max(0, Math.min(1, (waveProgress - 0.28) * 3.2));
+  for (let j = 0; j < a1.length; j++) {
+    if (a1[j] <= 0.05) continue;
+    for (let k = 0; k < a2.length; k++) {
+      const wVal = W2[j][k];
+      const s = Math.abs(wVal) * (a1[j] / maxA1) * (a2[k] / maxA2);
+      if (s < 0.12) continue;
+      netCtx.strokeStyle =
+        wVal >= 0
+          ? `rgba(56, 189, 248, ${Math.min(0.55, s * 0.5) * g2})`
+          : `rgba(248, 81, 73, ${Math.min(0.42, s * 0.35) * g2})`;
+      netCtx.lineWidth = Math.min(1.8, s * 1.4);
+      netCtx.beginPath();
+      netCtx.moveTo(h1X, h1Ys[j]);
+      netCtx.lineTo(h2X, h2Ys[k]);
+      netCtx.stroke();
     }
   }
 
-  const maxA1 = Math.max(...a1, 0.001);
-  h1Coords.forEach((pt, j) => {
+  const g3 = Math.max(0, Math.min(1, (waveProgress - 0.56) * 3.2));
+  for (let k = 0; k < a2.length; k++) {
+    if (a2[k] <= 0.05) continue;
+    for (let m = 0; m < probs.length; m++) {
+      const wVal = W3[k][m];
+      const s = Math.abs(wVal) * (a2[k] / maxA2);
+      if (s < 0.14) continue;
+      netCtx.strokeStyle =
+        wVal >= 0
+          ? `rgba(63, 185, 80, ${Math.min(0.7, s * 0.62) * g3})`
+          : `rgba(248, 81, 73, ${Math.min(0.45, s * 0.38) * g3})`;
+      netCtx.lineWidth = Math.min(2.2, s * 1.8);
+      netCtx.beginPath();
+      netCtx.moveTo(h2X, h2Ys[k]);
+      netCtx.lineTo(outX, outYs[m]);
+      netCtx.stroke();
+    }
+  }
+
+  netCtx.fillStyle = "#8b949e";
+  netCtx.font = "10px ui-monospace, monospace";
+  netCtx.textAlign = "center";
+  netCtx.fillText("16×16", inputCenterX, 11);
+  netCtx.fillText("H1(64)", h1X, 11);
+  netCtx.fillText("H2(32)", h2X, 11);
+  netCtx.fillText("Out", outX + 26, 11);
+
+  const gridBox = 44;
+  const cell = gridBox / GRID_SIZE;
+  const topY = (h - gridBox) / 2;
+  for (let r = 0; r < GRID_SIZE; r++) {
+    for (let c = 0; c < GRID_SIZE; c++) {
+      const val = x[r * GRID_SIZE + c];
+      netCtx.fillStyle = `rgba(230, 237, 243, ${0.1 + val * 0.9})`;
+      netCtx.fillRect(inputCenterX - gridBox / 2 + c * cell, topY + r * cell, cell - 0.3, cell - 0.3);
+    }
+  }
+
+  h1Ys.forEach((ny, j) => {
     const active = a1[j] > 0;
     const norm = active ? Math.min(1, a1[j] / maxA1) : 0;
     netCtx.beginPath();
-    netCtx.arc(pt.x, pt.y, active ? 2.4 + norm * 1.4 : 1.7, 0, Math.PI * 2);
+    netCtx.arc(h1X, ny, active ? 1.7 + norm * 0.5 : 1.25, 0, Math.PI * 2);
     netCtx.fillStyle = active
-      ? step === 2
-        ? `rgba(34, 197, 94, ${0.4 + norm * 0.6})`
-        : `rgba(56, 189, 248, ${0.3 + norm * 0.7})`
-      : "rgba(100, 116, 139, 0.28)";
+      ? `rgba(56, 189, 248, ${0.35 + norm * 0.65})`
+      : "rgba(139, 148, 158, 0.3)";
     netCtx.fill();
   });
 
-  h2Coords.forEach((pt, k) => {
+  h2Ys.forEach((ny, k) => {
     const active = a2[k] > 0;
     const norm = active ? Math.min(1, a2[k] / maxA2) : 0;
     netCtx.beginPath();
-    netCtx.arc(pt.x, pt.y, active ? 3.2 + norm * 1.8 : 2.2, 0, Math.PI * 2);
+    netCtx.arc(h2X, ny, active ? 2.2 + norm * 0.85 : 1.7, 0, Math.PI * 2);
     netCtx.fillStyle = active
-      ? step === 3
-        ? `rgba(34, 197, 94, ${0.45 + norm * 0.55})`
-        : `rgba(56, 189, 248, ${0.35 + norm * 0.65})`
-      : "rgba(100, 116, 139, 0.32)";
+      ? `rgba(56, 189, 248, ${0.4 + norm * 0.6})`
+      : "rgba(139, 148, 158, 0.35)";
     netCtx.fill();
   });
 
-  outCoords.forEach((pt, m) => {
+  netCtx.textAlign = "left";
+  outYs.forEach((ny, m) => {
     const p = probs[m];
     netCtx.beginPath();
-    netCtx.arc(pt.x, pt.y, 3.8 + p * 4, 0, Math.PI * 2);
+    netCtx.arc(outX, ny, 3.0 + p * 2.8, 0, Math.PI * 2);
     netCtx.fillStyle =
-      step === 4
-        ? `rgba(34, 197, 94, ${0.25 + p * 0.75})`
-        : `rgba(148, 163, 184, ${0.25 + p * 0.75})`;
+      waveProgress >= 0.85 && p > 0.25
+        ? `rgba(63, 185, 80, ${0.5 + p * 0.5})`
+        : "rgba(139, 148, 158, 0.45)";
     netCtx.fill();
 
-    netCtx.fillStyle = "#e2e8f0";
-    netCtx.font = "11px monospace";
-    netCtx.fillText(`${labels[m]} (${Math.round(p * 100)}%)`, pt.x + 10, pt.y + 4);
+    netCtx.fillStyle = p > 0.25 ? "#f0f6fc" : "#8b949e";
+    netCtx.font = "10.5px ui-monospace, monospace";
+    netCtx.fillText(`${labels[m]} ${(p * 100).toFixed(0)}%`, outX + 9, ny + 3.5);
   });
 }
 
-function renderMathStep(run, step) {
-  stepIndicator.textContent = `Step ${step} / ${TOTAL_STEPS}`;
-  prevStepBtn.disabled = step <= 1;
-  nextStepBtn.disabled = step >= TOTAL_STEPS;
-  drawNetworkFlow(run, step);
+function playThinkingAnimation(run, onComplete) {
+  cancelAnimation();
+  const durationMs = 700;
+  const start = performance.now();
+  thinkingStatus.textContent = "Thinking… propagating signal through layers";
 
-  const { x, z1, a1, z2, a2, logits, probs, ranked } = run;
+  function frame(now) {
+    const t = Math.min(1, (now - start) / durationMs);
+    drawNetworkScene(run, t);
+    if (t < 1) {
+      animFrameId = requestAnimationFrame(frame);
+    } else {
+      animFrameId = null;
+      if (onComplete) onComplete();
+    }
+  }
+
+  animFrameId = requestAnimationFrame(frame);
+}
+
+function renderAllSteps(run) {
+  drawNetworkScene(run, 1);
+
+  const { x, z1, a1, z2, a2, logits, probs, ranked, inkSum } = run;
   const { W1, b1, W2, b2, b3, labels } = modelData;
 
-  if (step === 1) {
-    const activeCount = x.filter((v) => v > 0.05).length;
-    const topPixels = x
-      .map((val, idx) => ({ idx, val }))
-      .sort((a, b) => b.val - a.val)
-      .slice(0, 5)
-      .map((item) => `x[${item.idx}] = ${item.val.toFixed(2)}`)
-      .join(", ");
+  const activePixels = x.filter((v) => v > 0.05).length;
+  const topPixels = x
+    .map((val, idx) => ({ idx, val }))
+    .sort((a, b) => b.val - a.val)
+    .slice(0, 3)
+    .map((item) => `x[${item.idx}]=${item.val.toFixed(2)}`)
+    .join(", ");
 
-    mathStepBox.innerHTML = `
-      <div class="math-title">Step 1: Centered 16×16 Input Vector x ∈ ℝ²⁵⁶</div>
-      <p class="muted-small">
-        Aligned by center of mass and contrast-normalized. Active cells (&gt;0.05):
-        <strong>${activeCount} / 256</strong>.
-      </p>
-      <div class="formula-line">x = [x₀, x₁, …, x₂₅₅]ᵀ  (ink sum = ${run.inkSum.toFixed(1)})</div>
-      <ul class="calc-list">
-        <li>Strongest pixels: ${topPixels || "none"}</li>
-      </ul>
-    `;
-    return;
-  }
+  const activeH1 = a1.filter((v) => v > 0).length;
+  const topH1 = a1
+    .map((val, idx) => ({ idx, val }))
+    .sort((a, b) => b.val - a.val)
+    .slice(0, 2)
+    .map(({ idx, val }) => `<li>h1[${idx}]: z¹=${z1[idx].toFixed(2)}, b¹=${b1[idx].toFixed(2)} → a¹=<strong>${val.toFixed(2)}</strong></li>`)
+    .join("");
 
-  if (step === 2) {
-    const activeH1 = a1.filter((v) => v > 0).length;
-    const topH1 = a1
-      .map((val, idx) => ({ idx, val }))
-      .sort((a, b) => b.val - a.val)
-      .slice(0, 3)
-      .map((item) => {
-        const j = item.idx;
-        const terms = [];
-        for (let i = 0; i < x.length && terms.length < 3; i++) {
-          if (x[i] > 0.25) terms.push(`${x[i].toFixed(2)}×${W1[i][j].toFixed(2)}`);
-        }
-        const termStr = terms.length ? terms.join(" + ") + " + …" : "0";
-        return `<li>h1[${j}]: z¹ = ${z1[j].toFixed(2)} (${termStr} + b¹=${b1[j].toFixed(2)}) → ReLU = <strong>${a1[j].toFixed(2)}</strong></li>`;
-      })
-      .join("");
+  const activeH2 = a2.filter((v) => v > 0).length;
+  const topH2 = a2
+    .map((val, idx) => ({ idx, val }))
+    .sort((a, b) => b.val - a.val)
+    .slice(0, 2)
+    .map(({ idx, val }) => `<li>h2[${idx}]: z²=${z2[idx].toFixed(2)}, b²=${b2[idx].toFixed(2)} → a²=<strong>${val.toFixed(2)}</strong></li>`)
+    .join("");
 
-    mathStepBox.innerHTML = `
-      <div class="math-title">Step 2: Hidden Layer 1 (64 ReLU Neurons)</div>
-      <p class="muted-small">
-        Linear transform over 256 inputs followed by ReLU: <strong>${activeH1} / ${a1.length}</strong> active.
-      </p>
-      <div class="formula-line">z¹ = W¹x + b¹,   a¹ = ReLU(z¹) = max(0, z¹)</div>
-      <ul class="calc-list">${topH1}</ul>
-    `;
-    return;
-  }
-
-  if (step === 3) {
-    const activeH2 = a2.filter((v) => v > 0).length;
-    const topH2 = a2
-      .map((val, idx) => ({ idx, val }))
-      .sort((a, b) => b.val - a.val)
-      .slice(0, 3)
-      .map((item) => {
-        const k = item.idx;
-        const terms = [];
-        for (let j = 0; j < a1.length && terms.length < 3; j++) {
-          if (a1[j] > 0.2) terms.push(`${a1[j].toFixed(2)}×${W2[j][k].toFixed(2)}`);
-        }
-        const termStr = terms.length ? terms.join(" + ") + " + …" : "0";
-        return `<li>h2[${k}]: z² = ${z2[k].toFixed(2)} (${termStr} + b²=${b2[k].toFixed(2)}) → ReLU = <strong>${a2[k].toFixed(2)}</strong></li>`;
-      })
-      .join("");
-
-    mathStepBox.innerHTML = `
-      <div class="math-title">Step 3: Hidden Layer 2 (32 ReLU Neurons)</div>
-      <p class="muted-small">
-        Combines Layer 1 stroke/shape features into higher-level digit patterns:
-        <strong>${activeH2} / ${a2.length}</strong> active.
-      </p>
-      <div class="formula-line">z² = W²a¹ + b²,   a² = ReLU(z²) = max(0, z²)</div>
-      <ul class="calc-list">${topH2}</ul>
-    `;
-    return;
-  }
-
-  const top3Logits = ranked
+  const top3Out = ranked
     .slice(0, 3)
     .map((item) => {
       const m = item.idx;
-      return `<li>Class "${labels[m]}": logit z³ = ${logits[m].toFixed(2)} (bias b³ = ${b3[m].toFixed(2)}) → Softmax = <strong>${(probs[m] * 100).toFixed(1)}%</strong></li>`;
+      return `<li>"${labels[m]}": z³=${logits[m].toFixed(2)} (b³=${b3[m].toFixed(2)}) → <strong>${(probs[m] * 100).toFixed(1)}%</strong></li>`;
     })
     .join("");
 
-  mathStepBox.innerHTML = `
-    <div class="math-title">Step 4: Output Logits z³ = W³a² + b³ &amp; Softmax</div>
-    <p class="muted-small">
-      Maps 32 features to 10 digit logits, then converts them into probabilities summing to 100%.
-    </p>
-    <div class="formula-line">z³ = W³a² + b³,   P(y = m) = exp(z³ₘ) / Σⱼ exp(z³ⱼ)</div>
-    <ul class="calc-list">${top3Logits}</ul>
+  mathAllSteps.innerHTML = `
+    <div class="step-block">
+      <h3 class="step-heading">1. Input Normalization (16×16 → ℝ²⁵⁶)</h3>
+      <p class="step-explain">Center square cropped, mass-centered, and peak-scaled to [0, 1]. Active: <strong>${activePixels}/256</strong> (mass ${inkSum.toFixed(1)}).</p>
+      <div class="latex-render">${renderLatex("\\mathbf{x} = \\frac{\\mathbf{x}_{\\text{raw}}}{\\max_i x_{\\text{raw},i}} \\in [0, 1]^{256}")}</div>
+      <div class="typed-formula">Typed: x = x_raw / max(x_raw) in [0, 1]^256</div>
+      <div class="code-line">X = np.where(max_vals &gt; 0, X / max_vals, 0.0)</div>
+      <ul class="calc-bullets"><li>Top pixels: ${topPixels || "none"}</li></ul>
+    </div>
+
+    <div class="step-block">
+      <h3 class="step-heading">2. Hidden Layer 1 (256 → 64 ReLU)</h3>
+      <p class="step-explain">${renderInlineMath("Linear combination with parameters $\\theta_1 = (\\mathbf{W}^{(1)}, \\mathbf{b}^{(1)})$ followed by ReLU.")} Active: <strong>${activeH1}/64</strong>.</p>
+      <div class="latex-render">${renderLatex("\\mathbf{z}^{(1)} = \\mathbf{W}^{(1)}\\mathbf{x} + \\mathbf{b}^{(1)}, \\quad \\mathbf{a}^{(1)} = \\max(\\mathbf{0}, \\mathbf{z}^{(1)})")}</div>
+      <div class="typed-formula">Typed: z1 = W1*x + b1;  a1 = max(0, z1)</div>
+      <div class="code-line">z1 = xb @ W1 + b1;  a1 = np.maximum(0.0, z1)</div>
+      <ul class="calc-bullets">${topH1}</ul>
+    </div>
+
+    <div class="step-block">
+      <h3 class="step-heading">3. Hidden Layer 2 (64 → 32 ReLU)</h3>
+      <p class="step-explain">${renderInlineMath("Aggregates first-layer stroke features with $\\theta_2 = (\\mathbf{W}^{(2)}, \\mathbf{b}^{(2)})$.")} Active: <strong>${activeH2}/32</strong>.</p>
+      <div class="latex-render">${renderLatex("z_k^{(2)} = b_k^{(2)} + \\sum_{j=1}^{64} W_{j,k}^{(2)} a_j^{(1)}, \\quad a_k^{(2)} = \\max(0, z_k^{(2)})")}</div>
+      <div class="typed-formula">Typed: z2_k = b2_k + sum_j(W2_{j,k} * a1_j);  a2_k = max(0, z2_k)</div>
+      <div class="code-line">z2 = a1 @ W2 + b2;  a2 = np.maximum(0.0, z2)</div>
+      <ul class="calc-bullets">${topH2}</ul>
+    </div>
+
+    <div class="step-block">
+      <h3 class="step-heading">4. Output Logits &amp; Softmax (32 → 10)</h3>
+      <p class="step-explain">${renderInlineMath("Maps 32 features to logits $\\mathbf{z}^{(3)}$ and normalizes exponentials into probabilities.")}</p>
+      <div class="latex-render">${renderLatex("P(y = m \\mid \\mathbf{x}; \\theta) = \\frac{\\exp(z_m^{(3)})}{\\sum_{j=0}^{9} \\exp(z_j^{(3)})}")}</div>
+      <div class="typed-formula">Typed: P(y = m) = exp(z3_m) / sum_j exp(z3_j)</div>
+      <div class="code-line">logits = a2 @ W3 + b3;  probs = softmax(logits)</div>
+      <ul class="calc-bullets">${top3Out}</ul>
+    </div>
   `;
 }
 
-prevStepBtn.addEventListener("click", () => {
-  if (!lastRun || currentStep <= 1) return;
-  currentStep -= 1;
-  renderMathStep(lastRun, currentStep);
-});
-
-nextStepBtn.addEventListener("click", () => {
-  if (!lastRun || currentStep >= TOTAL_STEPS) return;
-  currentStep += 1;
-  renderMathStep(lastRun, currentStep);
+replayAnimBtn.addEventListener("click", () => {
+  if (!lastRun) return;
+  playThinkingAnimation(lastRun, () => {
+    thinkingStatus.textContent = `Done — ${lastRun.a1.filter((v) => v > 0).length}/64 H1 & ${lastRun.a2.filter((v) => v > 0).length}/32 H2 active.`;
+  });
 });
 
 clearBtn.addEventListener("click", clearCanvas);
 
 submitBtn.addEventListener("click", () => {
   if (!modelData) {
-    guessOutput.innerHTML = "Model weights are still loading—try again in a moment.";
+    guessOutput.innerHTML = "Model weights are still loading—please wait a moment.";
     return;
   }
 
-  const { grid, inkSum } = extractNormalized16x16();
+  const { grid, inkSum } = extractCenteredSquare16x16();
 
   if (strokeCount === 0 || inkSum < 1.0) {
-    resetVisualizer();
+    resetInspector();
     guessOutput.innerHTML =
-      "<strong>Empty canvas:</strong> Draw a single digit (0–9) before submitting.";
+      "<strong>Empty active square:</strong> Draw a digit (0–9) inside the center square before submitting.";
     return;
   }
 
@@ -726,30 +832,35 @@ submitBtn.addEventListener("click", () => {
   const top1 = forward.ranked[0];
 
   lastRun = { ...forward, inkSum };
-  currentStep = 1;
+  replayAnimBtn.disabled = false;
+  guessOutput.classList.remove("doodle");
+  guessOutput.innerHTML = "<em>Thinking through neural pathways…</em>";
 
-  guessOutput.classList.toggle("doodle", check.isDoodle);
+  playThinkingAnimation(lastRun, () => {
+    thinkingStatus.textContent = `Done — ${lastRun.a1.filter((v) => v > 0).length}/64 H1 & ${lastRun.a2.filter((v) => v > 0).length}/32 H2 active.`;
+    guessOutput.classList.toggle("doodle", check.isDoodle);
 
-  if (check.isDoodle) {
-    guessOutput.innerHTML = `
-      <strong>Doodle or scribble</strong><br />
-      <span>${check.reason}</span><br />
-      <small>Tentative top guess: "${top1.label}" (${(top1.prob * 100).toFixed(1)}%)</small>
-    `;
-  } else {
-    const top3Html = forward.ranked
-      .slice(0, 3)
-      .map((item) => `${item.label}: ${(item.prob * 100).toFixed(1)}%`)
-      .join(" · ");
+    if (check.isDoodle) {
+      guessOutput.innerHTML = `
+        <strong>Doodle or scribble</strong> — ${check.reason}
+        <br /><small>Tentative guess: "${top1.label}" (${(top1.prob * 100).toFixed(1)}%)</small>
+      `;
+    } else {
+      const top3 = forward.ranked
+        .slice(0, 3)
+        .map((item) => `${item.label}: ${(item.prob * 100).toFixed(1)}%`)
+        .join(" · ");
 
-    guessOutput.innerHTML = `
-      <strong>AI Guess: ${top1.label}</strong> (${(top1.prob * 100).toFixed(1)}% confidence)<br />
-      <small>Top 3: ${top3Html}</small>
-    `;
-  }
+      guessOutput.innerHTML = `
+        <strong>AI Guess: ${top1.label}</strong> (${(top1.prob * 100).toFixed(1)}% confidence)
+        <br /><small>Top 3: ${top3}</small>
+      `;
+    }
 
-  renderProbBars(forward.probs, modelData.labels, top1.label, check.isDoodle);
-  renderMathStep(lastRun, currentStep);
+    renderProbBars(forward.probs, modelData.labels, top1.label, check.isDoodle);
+    renderAllSteps(lastRun);
+  });
 });
 
+redrawDisplayCanvas();
 loadModel();

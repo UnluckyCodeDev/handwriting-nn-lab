@@ -3,87 +3,130 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Handwriting NN Lab — 16×16 MNIST Model</title>
+  <title>Handwriting NN Lab</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
   <link rel="stylesheet" href="style.css" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
 </head>
 <body>
-  <main class="app">
-    <header class="app-header">
-      <h1>Handwriting NN Lab</h1>
-      <p class="subtitle">16×16 MNIST Network (256 → 64 → 32 → 10) · Step-by-Step Math &amp; Doodle Guard</p>
-    </header>
-
-    <section class="workspace">
-      <div class="canvas-card">
-        <div class="toolbar" role="toolbar" aria-label="Drawing tools">
-          <button type="button" class="tool-btn active" data-tool="pen">Pen</button>
-          <button type="button" class="tool-btn" data-tool="marker">Marker</button>
-          <button type="button" class="tool-btn" data-tool="eraser">Eraser</button>
-          <button type="button" id="clearBtn" class="action-btn secondary">Clear</button>
+  <div class="app-shell">
+    <!-- LEFT SIDEBAR: Pinned Header + Visualizer, Independently Scrollable Math -->
+    <aside class="left-sidebar" aria-label="Neural Network and Step-by-Step Math">
+      <div class="pinned-top">
+        <div class="sidebar-top-bar">
+          <span class="sidebar-label">NEURAL INSPECTOR</span>
+          <button type="button" id="replayAnimBtn" class="mini-btn" disabled>Replay</button>
         </div>
 
-        <div class="size-bar">
-          <label for="brushSize" class="size-label">
-            Brush size: <strong id="brushSizeValue">10px</strong>
-          </label>
-          <input id="brushSize" type="range" min="4" max="36" step="1" value="10" />
-        </div>
-
-        <div class="canvas-wrapper">
-          <canvas id="drawCanvas" width="320" height="320"></canvas>
-        </div>
-
-        <div class="footer-controls">
-          <span id="strokeMeta" class="meta-text">Strokes: 0 · Input type: none</span>
-          <button type="button" id="submitBtn" class="action-btn primary">Submit</button>
-        </div>
-
-        <div class="mini-previews">
-          <div class="preview-block">
-            <h3>Normalized 16×16 Input</h3>
-            <canvas id="previewCanvas" width="128" height="128" aria-label="Normalized 16x16 preview"></canvas>
+        <div class="pinned-viz">
+          <div class="section-heading-row">
+            <h2>Network Flow</h2>
+            <span class="arch-tag">256→64→32→10</span>
           </div>
-          <div class="preview-block">
-            <h3>Class Probabilities</h3>
-            <div id="probBars" class="prob-bars">
-              <span class="muted-small">Submit a drawing to see Softmax scores.</span>
-            </div>
-          </div>
+          <canvas id="netCanvas" width="380" height="250" aria-label="Neural network visualization"></canvas>
+          <p id="thinkingStatus" class="status-line">
+            Idle — draw in the center square and click Submit.
+          </p>
         </div>
       </div>
 
-      <aside class="inspector-card">
-        <div class="inspector-top">
-          <h2>AI Guess &amp; Math Steps</h2>
-          <div class="step-controls">
-            <button type="button" id="prevStepBtn" class="step-btn" disabled>← Prev</button>
-            <span id="stepIndicator" class="step-badge">Step 0 / 4</span>
-            <button type="button" id="nextStepBtn" class="step-btn" disabled>Next →</button>
+      <div class="math-scroll-pane">
+        <section class="steps-section">
+          <h2>Math &amp; Code</h2>
+          <div id="mathAllSteps" class="steps-stack">
+            <p class="muted-copy">
+              Submit a single digit (<strong>0–9</strong>) to view all four steps with LaTeX formulas and code.
+            </p>
+          </div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- RIGHT WORKSPACE -->
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-title-row">
+          <h1>Handwriting NN Lab</h1>
+          <span class="badge-flat">16×16 MNIST · 0–9 + Doodle Guard</span>
+        </div>
+        <p class="topbar-desc">
+          Draw a single digit (<strong>0–9</strong>) inside the highlighted <strong>center square</strong> of the canvas,
+          then click <strong>Submit</strong>. Non-digits or messy strokes are flagged as a <strong>doodle or scribble</strong>.
+        </p>
+        <p class="topbar-rules">
+          <strong>Rules &amp; Limits:</strong> Use bold strokes so details survive 16×16 scaling · Outer left/right margins
+          are outside the active square and ignored · Letters, multi-character strings, and sentences come in a later phase.
+        </p>
+      </header>
+
+      <main class="editor-row">
+        <div class="canvas-pane">
+          <div class="canvas-stage">
+            <canvas id="drawCanvas" width="560" height="340"></canvas>
+          </div>
+          <div class="canvas-status-strip">
+            <span id="strokeMeta">Strokes: 0 · Input: none</span>
+            <span id="activeZoneNote">Active zone: center 340×340 square</span>
           </div>
         </div>
 
-        <div id="guessOutput" class="guess-box">
-          Draw a single digit (<strong>0–9</strong>) and tap <strong>Submit</strong> to inspect the network math.
+        <nav class="right-rail" aria-label="Drawing Tools">
+          <div class="rail-block">
+            <span class="rail-label">Color</span>
+            <div id="colorPalette" class="palette-row" role="group" aria-label="Preset colors">
+              <button type="button" class="swatch active" data-color="#0f172a" style="--swatch: #0f172a;" title="Ink Black" aria-label="Ink Black"></button>
+              <button type="button" class="swatch" data-color="#2563eb" style="--swatch: #2563eb;" title="Blue" aria-label="Blue"></button>
+              <button type="button" class="swatch" data-color="#0d9488" style="--swatch: #0d9488;" title="Teal" aria-label="Teal"></button>
+              <button type="button" class="swatch" data-color="#dc2626" style="--swatch: #dc2626;" title="Red" aria-label="Red"></button>
+              <button type="button" class="swatch" data-color="#7c3aed" style="--swatch: #7c3aed;" title="Purple" aria-label="Purple"></button>
+            </div>
+          </div>
+
+          <div class="rail-block">
+            <div class="rail-label-pair">
+              <label for="brushSize" class="rail-label">Brush Size</label>
+              <span id="brushSizeValue" class="mono-val">12px</span>
+            </div>
+            <input id="brushSize" type="range" min="4" max="32" step="1" value="12" />
+          </div>
+
+          <div class="rail-block">
+            <label for="toolSelect" class="rail-label">Tool</label>
+            <select id="toolSelect" class="rail-select">
+              <option value="pen" selected>Pen (Uniform)</option>
+              <option value="brush">Brush (Stylus Pressure)</option>
+              <option value="eraser">Eraser</option>
+            </select>
+          </div>
+
+          <div class="rail-actions">
+            <button type="button" id="clearBtn" class="rail-btn clear">Clear</button>
+            <button type="button" id="submitBtn" class="rail-btn submit">Submit</button>
+          </div>
+        </nav>
+      </main>
+
+      <section class="output-pane" aria-label="AI Response and Diagnostics">
+        <div class="output-header">OUTPUT · AI RESPONSE</div>
+        <div id="guessOutput" class="output-guess">
+          Draw a digit (<strong>0–9</strong>) in the center square above and click <strong>Submit</strong>.
         </div>
 
-        <div class="net-block">
-          <h3>Network Activation Flow (256 → 64 ReLU → 32 ReLU → 10 Softmax)</h3>
-          <canvas id="netCanvas" width="520" height="180" aria-label="Neural network visualization"></canvas>
+        <div class="output-details">
+          <div class="detail-col">
+            <h3>Normalized 16×16 Input</h3>
+            <canvas id="previewCanvas" width="128" height="128" aria-label="Normalized 16x16 input"></canvas>
+          </div>
+          <div class="detail-col grow">
+            <h3>Class Probabilities</h3>
+            <div id="probBars" class="prob-bars">
+              <span class="muted-copy">No prediction yet.</span>
+            </div>
+          </div>
         </div>
-
-        <div id="mathStepBox" class="math-box">
-          <div class="math-title">Waiting for input</div>
-          <p class="muted-small">
-            Submit a digit to step through:
-            <strong>(1)</strong> Normalized 16×16 vector <code>x</code>,
-            <strong>(2)</strong> Layer 1 (64 ReLU),
-            <strong>(3)</strong> Layer 2 (32 ReLU), and
-            <strong>(4)</strong> Output logits &amp; <code>Softmax</code>.
-          </p>
-        </div>
-      </aside>
-    </section>
-  </main>
+      </section>
+    </div>
+  </div>
 
   <script src="app.js"></script>
 </body>
