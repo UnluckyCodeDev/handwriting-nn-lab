@@ -18,10 +18,13 @@ const strokeMeta = document.getElementById("strokeMeta");
 const probBars = document.getElementById("probBars");
 const mathStepBox = document.getElementById("mathStepBox");
 
+const GRID_SIZE = 16;
+const TOTAL_STEPS = 4;
+
 const TOOL_CONFIG = {
-  pen: { size: 7, alpha: 1.0, composite: "source-over" },
-  marker: { size: 16, alpha: 0.55, composite: "source-over" },
-  eraser: { size: 22, alpha: 1.0, composite: "destination-out" },
+  pen: { size: 10, alpha: 1.0, composite: "source-over" },
+  marker: { size: 18, alpha: 0.65, composite: "source-over" },
+  eraser: { size: 24, alpha: 1.0, composite: "destination-out" },
 };
 
 let currentTool = "pen";
@@ -31,7 +34,6 @@ let lastPointerType = "none";
 let lastPoint = null;
 let modelData = null;
 
-// Stores latest forward pass & step state (1..3)
 let lastRun = null;
 let currentStep = 0;
 
@@ -44,11 +46,11 @@ async function loadModel() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     modelData = await res.json();
     guessOutput.innerHTML =
-      'Model loaded! Draw a single digit (<strong>0–9</strong>) and tap <strong>Submit</strong>.';
+      '16×16 model loaded! Draw a single digit (<strong>0–9</strong>) and tap <strong>Submit</strong>.';
   } catch (err) {
     console.error("Failed to load model/weights.json:", err);
     guessOutput.innerHTML =
-      '<strong>Model not loaded:</strong> Make sure <code>model/weights.json</code> exists and you are serving via a local server or GitHub Pages.';
+      '<strong>Model not loaded:</strong> Make sure <code>model/weights.json</code> exists and is served over HTTP/GitHub Pages.';
   }
 }
 
@@ -81,7 +83,7 @@ function resetVisualizer() {
   currentStep = 0;
   prevStepBtn.disabled = true;
   nextStepBtn.disabled = true;
-  stepIndicator.textContent = "Step 0 / 3";
+  stepIndicator.textContent = `Step 0 / ${TOTAL_STEPS}`;
   guessOutput.classList.remove("doodle");
   probBars.innerHTML = '<span class="muted-small">Submit a drawing to see Softmax scores.</span>';
   mathStepBox.innerHTML = `
@@ -175,7 +177,8 @@ function stopDrawing(event) {
 drawCanvas.addEventListener("pointerup", stopDrawing);
 drawCanvas.addEventListener("pointercancel", stopDrawing);
 
-function extractNormalized8x8() {
+// Extract 16x16 grid with bounding-box scaling + center-of-mass alignment like MNIST
+function extractNormalized16x16() {
   const temp = document.createElement("canvas");
   temp.width = drawCanvas.width;
   temp.height = drawCanvas.height;
@@ -207,10 +210,10 @@ function extractNormalized8x8() {
   }
 
   if (maxX < minX || maxY < minY) {
-    return { grid: new Array(64).fill(0), inkSum: 0 };
+    return { grid: new Array(GRID_SIZE * GRID_SIZE).fill(0), inkSum: 0 };
   }
 
-  const pad = 12;
+  const pad = 14;
   minX = Math.max(0, minX - pad);
   minY = Math.max(0, minY - pad);
   maxX = Math.min(w - 1, maxX + pad);
@@ -219,41 +222,82 @@ function extractNormalized8x8() {
   const boxW = Math.max(1, maxX - minX + 1);
   const boxH = Math.max(1, maxY - minY + 1);
 
-  const centered = document.createElement("canvas");
-  centered.width = 8;
-  centered.height = 8;
-  const cCtx = centered.getContext("2d");
-  cCtx.fillStyle = "#ffffff";
-  cCtx.fillRect(0, 0, 8, 8);
+  // Fit into 12x12 inside 16x16 so there's room for center-of-mass shifting
+  const scaled = document.createElement("canvas");
+  scaled.width = GRID_SIZE;
+  scaled.height = GRID_SIZE;
+  const sCtx = scaled.getContext("2d");
+  sCtx.fillStyle = "#ffffff";
+  sCtx.fillRect(0, 0, GRID_SIZE, GRID_SIZE);
 
-  const targetSize = 6;
-  const scale = Math.min(targetSize / boxW, targetSize / boxH);
+  const targetBox = 12;
+  const scale = Math.min(targetBox / boxW, targetBox / boxH);
   const drawW = boxW * scale;
   const drawH = boxH * scale;
-  const offsetX = (8 - drawW) / 2;
-  const offsetY = (8 - drawH) / 2;
+  const startX = (GRID_SIZE - drawW) / 2;
+  const startY = (GRID_SIZE - drawH) / 2;
 
-  cCtx.drawImage(temp, minX, minY, boxW, boxH, offsetX, offsetY, drawW, drawH);
+  sCtx.drawImage(temp, minX, minY, boxW, boxH, startX, startY, drawW, drawH);
 
-  const smallData = cCtx.getImageData(0, 0, 8, 8).data;
-  const grid = [];
-  let inkSum = 0;
+  const rawData = sCtx.getImageData(0, 0, GRID_SIZE, GRID_SIZE).data;
+  const rawGrid = new Array(GRID_SIZE * GRID_SIZE).fill(0);
 
-  for (let i = 0; i < smallData.length; i += 4) {
-    const lum =
-      (0.299 * smallData[i] + 0.587 * smallData[i + 1] + 0.114 * smallData[i + 2]) / 255;
-    const darkness = Math.max(0, Math.min(1, 1 - lum));
-    grid.push(darkness);
-    inkSum += darkness;
+  let totalMass = 0;
+  let weightedX = 0;
+  let weightedY = 0;
+
+  for (let y = 0; y < GRID_SIZE; y++) {
+    for (let x = 0; x < GRID_SIZE; x++) {
+      const idx = (y * GRID_SIZE + x) * 4;
+      const lum =
+        (0.299 * rawData[idx] + 0.587 * rawData[idx + 1] + 0.114 * rawData[idx + 2]) / 255;
+      // Lift subtle anti-aliased strokes slightly so thin lines stay legible
+      const darkness = Math.max(0, Math.min(1, Math.pow(1 - lum, 0.78)));
+      const pIdx = y * GRID_SIZE + x;
+      rawGrid[pIdx] = darkness;
+
+      totalMass += darkness;
+      weightedX += x * darkness;
+      weightedY += y * darkness;
+    }
   }
 
-  previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
-  const cellW = previewCanvas.width / 8;
-  const cellH = previewCanvas.height / 8;
+  // Shift so center of mass sits near center of 16x16 (7.5, 7.5)
+  const centeredGrid = new Array(GRID_SIZE * GRID_SIZE).fill(0);
+  if (totalMass > 0) {
+    const cx = weightedX / totalMass;
+    const cy = weightedY / totalMass;
+    const shiftX = Math.round(7.5 - cx);
+    const shiftY = Math.round(7.5 - cy);
 
-  for (let row = 0; row < 8; row++) {
-    for (let col = 0; col < 8; col++) {
-      const val = grid[row * 8 + col];
+    for (let y = 0; y < GRID_SIZE; y++) {
+      for (let x = 0; x < GRID_SIZE; x++) {
+        const nx = x + shiftX;
+        const ny = y + shiftY;
+        if (nx >= 0 && nx < GRID_SIZE && ny >= 0 && ny < GRID_SIZE) {
+          centeredGrid[ny * GRID_SIZE + nx] = rawGrid[y * GRID_SIZE + x];
+        }
+      }
+    }
+  }
+
+  // Normalize peak pixel brightness to [0, 1] matching train.py
+  const peak = Math.max(...centeredGrid, 0);
+  let inkSum = 0;
+  const grid = centeredGrid.map((v) => {
+    const norm = peak > 0 ? v / peak : 0;
+    inkSum += norm;
+    return norm;
+  });
+
+  // Render preview
+  previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+  const cellW = previewCanvas.width / GRID_SIZE;
+  const cellH = previewCanvas.height / GRID_SIZE;
+
+  for (let row = 0; row < GRID_SIZE; row++) {
+    for (let col = 0; col < GRID_SIZE; col++) {
+      const val = grid[row * GRID_SIZE + col];
       const shade = Math.round(val * 255);
       previewCtx.fillStyle = `rgb(${shade}, ${shade}, ${shade})`;
       previewCtx.fillRect(col * cellW, row * cellH, cellW, cellH);
@@ -274,15 +318,16 @@ function softmax(logits) {
   return exps.map((v) => v / sum);
 }
 
+// 256 -> 64 (ReLU) -> 32 (ReLU) -> 10 (Softmax)
 function predictForward(x, weights) {
-  const { W1, b1, W2, b2, labels } = weights;
-  const hiddenDim = b1.length;
-  const outDim = b2.length;
+  const { W1, b1, W2, b2, W3, b3, labels } = weights;
+  const h1Dim = b1.length;
+  const h2Dim = b2.length;
+  const outDim = b3.length;
 
-  const z1 = new Array(hiddenDim).fill(0);
-  const a1 = new Array(hiddenDim).fill(0);
-
-  for (let j = 0; j < hiddenDim; j++) {
+  const z1 = new Array(h1Dim).fill(0);
+  const a1 = new Array(h1Dim).fill(0);
+  for (let j = 0; j < h1Dim; j++) {
     let sum = b1[j];
     for (let i = 0; i < x.length; i++) {
       sum += x[i] * W1[i][j];
@@ -291,13 +336,24 @@ function predictForward(x, weights) {
     a1[j] = relu(sum);
   }
 
-  const logits = new Array(outDim).fill(0);
-  for (let k = 0; k < outDim; k++) {
+  const z2 = new Array(h2Dim).fill(0);
+  const a2 = new Array(h2Dim).fill(0);
+  for (let k = 0; k < h2Dim; k++) {
     let sum = b2[k];
-    for (let j = 0; j < hiddenDim; j++) {
+    for (let j = 0; j < h1Dim; j++) {
       sum += a1[j] * W2[j][k];
     }
-    logits[k] = sum;
+    z2[k] = sum;
+    a2[k] = relu(sum);
+  }
+
+  const logits = new Array(outDim).fill(0);
+  for (let m = 0; m < outDim; m++) {
+    let sum = b3[m];
+    for (let k = 0; k < h2Dim; k++) {
+      sum += a2[k] * W3[k][m];
+    }
+    logits[m] = sum;
   }
 
   const probs = softmax(logits);
@@ -305,7 +361,7 @@ function predictForward(x, weights) {
     .map((prob, idx) => ({ label: labels[idx], prob, logit: logits[idx], idx }))
     .sort((a, b) => b.prob - a.prob);
 
-  return { x, z1, a1, logits, probs, ranked };
+  return { x, z1, a1, z2, a2, logits, probs, ranked };
 }
 
 function classifyWithDoodleGuard(inkSum, forwardResult) {
@@ -314,14 +370,15 @@ function classifyWithDoodleGuard(inkSum, forwardResult) {
   const top2 = ranked[1];
   const margin = top1.prob - top2.prob;
 
-  if (inkSum < 1.2 || inkSum > 34) {
+  // Scaled for 16x16 grid (256 cells)
+  if (inkSum < 4.5 || inkSum > 130) {
     return {
       isDoodle: true,
-      reason: `Ink total (${inkSum.toFixed(1)}) looks like a scribble or doodle rather than a single digit.`,
+      reason: `Ink coverage (${inkSum.toFixed(1)}) looks like a scribble or doodle rather than a single digit.`,
     };
   }
 
-  if (top1.prob < 0.55 || margin < 0.2) {
+  if (top1.prob < 0.6 || margin < 0.22) {
     return {
       isDoodle: true,
       reason: `Low confidence (${(top1.prob * 100).toFixed(1)}%) or close runner-up ("${top2.label}" at ${(top2.prob * 100).toFixed(1)}%).`,
@@ -356,104 +413,122 @@ function drawNetworkFlow(run, step) {
 
   if (!run || !modelData) return;
 
-  const { x, a1, probs } = run;
-  const { W2, labels } = modelData;
-  const maxA1 = Math.max(...a1, 0.001);
+  const { x, a1, a2, probs } = run;
+  const { W3, labels } = modelData;
+  const maxA2 = Math.max(...a2, 0.001);
 
-  const inputX = 48;
-  const hiddenX = w * 0.5;
-  const outputX = w - 52;
+  const inputX = 44;
+  const h1X = w * 0.36;
+  const h2X = w * 0.62;
+  const outX = w - 62;
 
-  const hiddenCount = a1.length;
-  const outCount = probs.length;
-
-  const hiddenCoords = Array.from({ length: hiddenCount }, (_, j) => ({
-    x: hiddenX,
-    y: 14 + (j / (hiddenCount - 1 || 1)) * (h - 28),
+  const h1Coords = Array.from({ length: a1.length }, (_, j) => ({
+    x: h1X,
+    y: 12 + (j / (a1.length - 1 || 1)) * (h - 24),
   }));
 
-  const outputCoords = Array.from({ length: outCount }, (_, k) => ({
-    x: outputX,
-    y: 18 + (k / (outCount - 1 || 1)) * (h - 36),
+  const h2Coords = Array.from({ length: a2.length }, (_, k) => ({
+    x: h2X,
+    y: 16 + (k / (a2.length - 1 || 1)) * (h - 32),
   }));
 
-  // Draw stronger hidden -> output connections (dimmed if still on step 1)
-  const w2AlphaScale = step >= 2 ? 1 : 0.2;
-  for (let j = 0; j < hiddenCount; j++) {
-    if (a1[j] <= 0) continue;
-    for (let k = 0; k < outCount; k++) {
-      const weight = W2[j][k];
-      const strength = Math.abs(weight) * (a1[j] / maxA1);
+  const outCoords = Array.from({ length: probs.length }, (_, m) => ({
+    x: outX,
+    y: 18 + (m / (probs.length - 1 || 1)) * (h - 36),
+  }));
+
+  // Draw stronger h2 -> output connections
+  const outEdgeScale = step >= 3 ? 1 : 0.22;
+  for (let k = 0; k < a2.length; k++) {
+    if (a2[k] <= 0) continue;
+    for (let m = 0; m < probs.length; m++) {
+      const weight = W3[k][m];
+      const strength = Math.abs(weight) * (a2[k] / maxA2);
       if (strength < 0.14) continue;
       netCtx.strokeStyle =
         weight >= 0
-          ? `rgba(56, 189, 248, ${Math.min(0.65, strength * 0.55) * w2AlphaScale})`
-          : `rgba(248, 113, 113, ${Math.min(0.55, strength * 0.45) * w2AlphaScale})`;
-      netCtx.lineWidth = Math.min(2.5, strength * 2);
+          ? `rgba(56, 189, 248, ${Math.min(0.65, strength * 0.55) * outEdgeScale})`
+          : `rgba(248, 113, 113, ${Math.min(0.55, strength * 0.45) * outEdgeScale})`;
+      netCtx.lineWidth = Math.min(2.4, strength * 1.9);
       netCtx.beginPath();
-      netCtx.moveTo(hiddenCoords[j].x, hiddenCoords[j].y);
-      netCtx.lineTo(outputCoords[k].x, outputCoords[k].y);
+      netCtx.moveTo(h2Coords[k].x, h2Coords[k].y);
+      netCtx.lineTo(outCoords[m].x, outCoords[m].y);
       netCtx.stroke();
     }
   }
 
-  // Draw input column (compact 8x8 mini-grid)
-  const gridSize = 48;
-  const cell = gridSize / 8;
+  // Input 16x16 mini grid
+  const gridSize = 52;
+  const cell = gridSize / GRID_SIZE;
   const gridTop = (h - gridSize) / 2;
-  for (let r = 0; r < 8; r++) {
-    for (let c = 0; c < 8; c++) {
-      const val = x[r * 8 + c];
+  for (let r = 0; r < GRID_SIZE; r++) {
+    for (let c = 0; c < GRID_SIZE; c++) {
+      const val = x[r * GRID_SIZE + c];
       netCtx.fillStyle =
         step === 1
-          ? `rgba(56, 189, 248, ${0.15 + val * 0.85})`
-          : `rgba(226, 232, 240, ${0.12 + val * 0.88})`;
-      netCtx.fillRect(inputX - gridSize / 2 + c * cell, gridTop + r * cell, cell - 0.5, cell - 0.5);
+          ? `rgba(56, 189, 248, ${0.12 + val * 0.88})`
+          : `rgba(226, 232, 240, ${0.1 + val * 0.9})`;
+      netCtx.fillRect(inputX - gridSize / 2 + c * cell, gridTop + r * cell, cell - 0.3, cell - 0.3);
     }
   }
 
-  // Draw hidden nodes
-  hiddenCoords.forEach((pt, j) => {
+  // Hidden Layer 1 (64)
+  const maxA1 = Math.max(...a1, 0.001);
+  h1Coords.forEach((pt, j) => {
     const active = a1[j] > 0;
     const norm = active ? Math.min(1, a1[j] / maxA1) : 0;
     netCtx.beginPath();
-    netCtx.arc(pt.x, pt.y, active ? 3.5 + norm * 2 : 2.5, 0, Math.PI * 2);
+    netCtx.arc(pt.x, pt.y, active ? 2.4 + norm * 1.4 : 1.7, 0, Math.PI * 2);
     netCtx.fillStyle = active
       ? step === 2
-        ? `rgba(34, 197, 94, ${0.45 + norm * 0.55})`
-        : `rgba(56, 189, 248, ${0.35 + norm * 0.65})`
-      : "rgba(100, 116, 139, 0.35)";
+        ? `rgba(34, 197, 94, ${0.4 + norm * 0.6})`
+        : `rgba(56, 189, 248, ${0.3 + norm * 0.7})`
+      : "rgba(100, 116, 139, 0.28)";
     netCtx.fill();
   });
 
-  // Draw output nodes + labels
-  outputCoords.forEach((pt, k) => {
-    const p = probs[k];
+  // Hidden Layer 2 (32)
+  h2Coords.forEach((pt, k) => {
+    const active = a2[k] > 0;
+    const norm = active ? Math.min(1, a2[k] / maxA2) : 0;
     netCtx.beginPath();
-    netCtx.arc(pt.x, pt.y, 4 + p * 4, 0, Math.PI * 2);
+    netCtx.arc(pt.x, pt.y, active ? 3.2 + norm * 1.8 : 2.2, 0, Math.PI * 2);
+    netCtx.fillStyle = active
+      ? step === 3
+        ? `rgba(34, 197, 94, ${0.45 + norm * 0.55})`
+        : `rgba(56, 189, 248, ${0.35 + norm * 0.65})`
+      : "rgba(100, 116, 139, 0.32)";
+    netCtx.fill();
+  });
+
+  // Output (10)
+  outCoords.forEach((pt, m) => {
+    const p = probs[m];
+    netCtx.beginPath();
+    netCtx.arc(pt.x, pt.y, 3.8 + p * 4, 0, Math.PI * 2);
     netCtx.fillStyle =
-      step === 3
+      step === 4
         ? `rgba(34, 197, 94, ${0.25 + p * 0.75})`
         : `rgba(148, 163, 184, ${0.25 + p * 0.75})`;
     netCtx.fill();
 
     netCtx.fillStyle = "#e2e8f0";
     netCtx.font = "11px monospace";
-    netCtx.fillText(`${labels[k]} (${Math.round(p * 100)}%)`, pt.x + 10, pt.y + 4);
+    netCtx.fillText(`${labels[m]} (${Math.round(p * 100)}%)`, pt.x + 10, pt.y + 4);
   });
 }
 
 function renderMathStep(run, step) {
-  stepIndicator.textContent = `Step ${step} / 3`;
+  stepIndicator.textContent = `Step ${step} / ${TOTAL_STEPS}`;
   prevStepBtn.disabled = step <= 1;
-  nextStepBtn.disabled = step >= 3;
+  nextStepBtn.disabled = step >= TOTAL_STEPS;
   drawNetworkFlow(run, step);
 
-  const { x, z1, a1, logits, probs, ranked } = run;
-  const { W1, b1, W2, b2, labels } = modelData;
+  const { x, z1, a1, z2, a2, logits, probs, ranked } = run;
+  const { W1, b1, W2, b2, b3, labels } = modelData;
 
   if (step === 1) {
-    const nonZeroCount = x.filter((v) => v > 0.02).length;
+    const activeCount = x.filter((v) => v > 0.05).length;
     const topPixels = x
       .map((val, idx) => ({ idx, val }))
       .sort((a, b) => b.val - a.val)
@@ -462,69 +537,91 @@ function renderMathStep(run, step) {
       .join(", ");
 
     mathStepBox.innerHTML = `
-      <div class="math-title">Step 1: Input Vector x ∈ ℝ⁶⁴</div>
+      <div class="math-title">Step 1: Centered 16×16 Input Vector x ∈ ℝ²⁵⁶</div>
       <p class="muted-small">
-        Flattened 8×8 normalized intensities (0 = white, 1 = dark ink). Active pixels (&gt;0.02):
-        <strong>${nonZeroCount} / 64</strong>.
+        Aligned by center of mass and contrast-normalized. Active cells (&gt;0.05):
+        <strong>${activeCount} / 256</strong>.
       </p>
-      <div class="formula-line">x = [x₀, x₁, …, x₆₃]ᵀ  (ink sum = ${run.inkSum.toFixed(2)})</div>
+      <div class="formula-line">x = [x₀, x₁, …, x₂₅₅]ᵀ  (ink sum = ${run.inkSum.toFixed(1)})</div>
       <ul class="calc-list">
-        <li>Strongest input pixels: ${topPixels || "none"}</li>
+        <li>Strongest pixels: ${topPixels || "none"}</li>
       </ul>
     `;
     return;
   }
 
   if (step === 2) {
-    const activeHidden = a1.filter((v) => v > 0).length;
-    // Show top 3 strongest hidden neurons by activation a1
-    const sampleIndices = a1
+    const activeH1 = a1.filter((v) => v > 0).length;
+    const topH1 = a1
       .map((val, idx) => ({ idx, val }))
       .sort((a, b) => b.val - a.val)
       .slice(0, 3)
-      .map((item) => item.idx);
-
-    const sampleItems = sampleIndices
-      .map((j) => {
-        // Partial dot product over first 4 non-zero inputs for readability
+      .map((item) => {
+        const j = item.idx;
         const terms = [];
         for (let i = 0; i < x.length && terms.length < 3; i++) {
-          if (x[i] > 0.05) {
-            terms.push(`${x[i].toFixed(2)}×${W1[i][j].toFixed(2)}`);
-          }
+          if (x[i] > 0.25) terms.push(`${x[i].toFixed(2)}×${W1[i][j].toFixed(2)}`);
         }
         const termStr = terms.length ? terms.join(" + ") + " + …" : "0";
-        return `<li>Neuron h[${j}]: z¹ = ${z1[j].toFixed(2)} (${termStr} + b¹=${b1[j].toFixed(2)}) → ReLU = <strong>${a1[j].toFixed(2)}</strong></li>`;
+        return `<li>h1[${j}]: z¹ = ${z1[j].toFixed(2)} (${termStr} + b¹=${b1[j].toFixed(2)}) → ReLU = <strong>${a1[j].toFixed(2)}</strong></li>`;
       })
       .join("");
 
     mathStepBox.innerHTML = `
-      <div class="math-title">Step 2: Hidden Layer z¹ = W¹x + b¹ &amp; ReLU</div>
+      <div class="math-title">Step 2: Hidden Layer 1 (64 ReLU Neurons)</div>
       <p class="muted-small">
-        Each hidden neuron takes a weighted sum of all 64 inputs plus bias, then applies ReLU:
-        <strong>${activeHidden} / ${a1.length}</strong> neurons activated.
+        Linear transform over 256 inputs followed by ReLU: <strong>${activeH1} / ${a1.length}</strong> active.
       </p>
       <div class="formula-line">z¹ = W¹x + b¹,   a¹ = ReLU(z¹) = max(0, z¹)</div>
-      <ul class="calc-list">${sampleItems}</ul>
+      <ul class="calc-list">${topH1}</ul>
     `;
     return;
   }
 
-  // Step 3: Output logits & Softmax
+  if (step === 3) {
+    const activeH2 = a2.filter((v) => v > 0).length;
+    const topH2 = a2
+      .map((val, idx) => ({ idx, val }))
+      .sort((a, b) => b.val - a.val)
+      .slice(0, 3)
+      .map((item) => {
+        const k = item.idx;
+        const terms = [];
+        for (let j = 0; j < a1.length && terms.length < 3; j++) {
+          if (a1[j] > 0.2) terms.push(`${a1[j].toFixed(2)}×${W2[j][k].toFixed(2)}`);
+        }
+        const termStr = terms.length ? terms.join(" + ") + " + …" : "0";
+        return `<li>h2[${k}]: z² = ${z2[k].toFixed(2)} (${termStr} + b²=${b2[k].toFixed(2)}) → ReLU = <strong>${a2[k].toFixed(2)}</strong></li>`;
+      })
+      .join("");
+
+    mathStepBox.innerHTML = `
+      <div class="math-title">Step 3: Hidden Layer 2 (32 ReLU Neurons)</div>
+      <p class="muted-small">
+        Combines Layer 1 stroke/shape features into higher-level digit patterns:
+        <strong>${activeH2} / ${a2.length}</strong> active.
+      </p>
+      <div class="formula-line">z² = W²a¹ + b²,   a² = ReLU(z²) = max(0, z²)</div>
+      <ul class="calc-list">${topH2}</ul>
+    `;
+    return;
+  }
+
+  // Step 4: Output logits & Softmax
   const top3Logits = ranked
     .slice(0, 3)
     .map((item) => {
-      const k = item.idx;
-      return `<li>Class "${labels[k]}": logit z² = ${logits[k].toFixed(2)} (bias b² = ${b2[k].toFixed(2)}) → Softmax = <strong>${(probs[k] * 100).toFixed(1)}%</strong></li>`;
+      const m = item.idx;
+      return `<li>Class "${labels[m]}": logit z³ = ${logits[m].toFixed(2)} (bias b³ = ${b3[m].toFixed(2)}) → Softmax = <strong>${(probs[m] * 100).toFixed(1)}%</strong></li>`;
     })
     .join("");
 
   mathStepBox.innerHTML = `
-    <div class="math-title">Step 3: Output Logits z² = W²a¹ + b² &amp; Softmax</div>
+    <div class="math-title">Step 4: Output Logits z³ = W³a² + b³ &amp; Softmax</div>
     <p class="muted-small">
-      Hidden activations feed into 10 output scores (logits), which Softmax turns into probabilities summing to 100%.
+      Maps 32 features to 10 digit logits, then converts them into probabilities summing to 100%.
     </p>
-    <div class="formula-line">z² = W²a¹ + b²,   P(y = k) = exp(z²ₖ) / Σⱼ exp(z²ⱼ)</div>
+    <div class="formula-line">z³ = W³a² + b³,   P(y = m) = exp(z³ₘ) / Σⱼ exp(z³ⱼ)</div>
     <ul class="calc-list">${top3Logits}</ul>
   `;
 }
@@ -536,7 +633,7 @@ prevStepBtn.addEventListener("click", () => {
 });
 
 nextStepBtn.addEventListener("click", () => {
-  if (!lastRun || currentStep >= 3) return;
+  if (!lastRun || currentStep >= TOTAL_STEPS) return;
   currentStep += 1;
   renderMathStep(lastRun, currentStep);
 });
@@ -549,9 +646,9 @@ submitBtn.addEventListener("click", () => {
     return;
   }
 
-  const { grid, inkSum } = extractNormalized8x8();
+  const { grid, inkSum } = extractNormalized16x16();
 
-  if (strokeCount === 0 || inkSum < 0.25) {
+  if (strokeCount === 0 || inkSum < 1.0) {
     resetVisualizer();
     guessOutput.innerHTML =
       "<strong>Empty canvas:</strong> Draw a single digit (0–9) before submitting.";

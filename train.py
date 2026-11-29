@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 import numpy as np
-from sklearn.datasets import load_digits
+from sklearn.datasets import fetch_openml
 from sklearn.model_selection import train_test_split
 
 
@@ -10,7 +10,6 @@ def relu(z):
 
 
 def softmax(logits):
-    # Subtract row max for numerical stability so exp() doesn't overflow
     shifted = logits - np.max(logits, axis=1, keepdims=True)
     exp_vals = np.exp(shifted)
     return exp_vals / np.sum(exp_vals, axis=1, keepdims=True)
@@ -22,38 +21,98 @@ def cross_entropy_loss(probs, y_one_hot):
     return -np.mean(np.sum(y_one_hot * np.log(clipped), axis=1))
 
 
+def downsample_28_to_16(images_28):
+    """
+    Bilinear-like area resize from (N, 28, 28) to (N, 16, 16) using pure NumPy.
+    """
+    n = images_28.shape[0]
+    src_coords = np.linspace(0, 27, 16)
+    x0 = np.floor(src_coords).astype(int)
+    x1 = np.minimum(x0 + 1, 27)
+    wx = src_coords - x0
+
+    # Interpolate rows then columns
+    row_interp = (
+        images_28[:, x0, :] * (1.0 - wx)[None, :, None]
+        + images_28[:, x1, :] * wx[None, :, None]
+    )
+    out = (
+        row_interp[:, :, x0] * (1.0 - wx)[None, None, :]
+        + row_interp[:, :, x1] * wx[None, None, :]
+    )
+    return out.reshape(n, 256)
+
+
+def augment_shift(X_flat, rng):
+    """
+    Randomly shift 16x16 images by -1, 0, or +1 pixel in x and y so the model
+    handles slightly off-center freehand drawings.
+    """
+    n = X_flat.shape[0]
+    imgs = X_flat.reshape(n, 16, 16)
+    shifted = np.zeros_like(imgs)
+    dx = rng.integers(-1, 2, size=n)
+    dy = rng.integers(-1, 2, size=n)
+
+    for i in range(n):
+        sx, sy = int(dx[i]), int(dy[i])
+        src_x0 = max(0, -sx)
+        src_x1 = min(16, 16 - sx)
+        dst_x0 = max(0, sx)
+        dst_x1 = min(16, 16 + sx)
+
+        src_y0 = max(0, -sy)
+        src_y1 = min(16, 16 - sy)
+        dst_y0 = max(0, sy)
+        dst_y1 = min(16, 16 + sy)
+
+        shifted[i, dst_y0:dst_y1, dst_x0:dst_x1] = imgs[i, src_y0:src_y1, src_x0:src_x1]
+
+    return shifted.reshape(n, 256)
+
+
 def main():
-    # 1. Load 8x8 digits dataset (values originally in 0..16)
-    X, y = load_digits(return_X_y=True)
-    X = X / 16.0  # Normalize to [0.0, 1.0]
+    print("Fetching MNIST (70,000 handwritten digits)...")
+    mnist = fetch_openml("mnist_784", version=1, as_frame=False, parser="liac-arff")
+    X_28 = (mnist.data.astype(np.float32) / 255.0).reshape(-1, 28, 28)
+    y = mnist.target.astype(int)
+
+    print("Downsampling 28x28 -> 16x16...")
+    X = downsample_28_to_16(X_28)
+
+    # Normalize peak contrast per sample to [0, 1] so faint strokes match bold ones
+    max_vals = np.max(X, axis=1, keepdims=True)
+    X = np.where(max_vals > 0, X / max_vals, 0.0)
 
     num_classes = 10
-    y_one_hot = np.eye(num_classes)[y]
+    y_one_hot = np.eye(num_classes, dtype=np.float32)[y]
 
     X_train, X_test, y_train, y_test, y_train_oh, y_test_oh = train_test_split(
-        X, y, y_one_hot, test_size=0.2, random_state=42, stratify=y
+        X, y, y_one_hot, test_size=10000, random_state=42, stratify=y
     )
 
-    # 2. Initialize weights (He-style scaling for ReLU hidden layer)
     rng = np.random.default_rng(42)
-    input_dim = X_train.shape[1]  # 64 (8x8)
-    hidden_dim = 32
+    input_dim = 256  # 16x16
+    h1_dim = 64
+    h2_dim = 32
 
-    W1 = rng.standard_normal((input_dim, hidden_dim)) * np.sqrt(2.0 / input_dim)
-    b1 = np.zeros((1, hidden_dim))
+    W1 = (rng.standard_normal((input_dim, h1_dim)) * np.sqrt(2.0 / input_dim)).astype(np.float32)
+    b1 = np.zeros((1, h1_dim), dtype=np.float32)
 
-    W2 = rng.standard_normal((hidden_dim, num_classes)) * np.sqrt(1.0 / hidden_dim)
-    b2 = np.zeros((1, num_classes))
+    W2 = (rng.standard_normal((h1_dim, h2_dim)) * np.sqrt(2.0 / h1_dim)).astype(np.float32)
+    b2 = np.zeros((1, h2_dim), dtype=np.float32)
 
-    # 3. Train with mini-batch gradient descent
-    epochs = 250
-    batch_size = 64
-    learning_rate = 0.15
+    W3 = (rng.standard_normal((h2_dim, num_classes)) * np.sqrt(1.0 / h2_dim)).astype(np.float32)
+    b3 = np.zeros((1, num_classes), dtype=np.float32)
+
+    epochs = 25
+    batch_size = 128
+    learning_rate = 0.08
     n_samples = X_train.shape[0]
 
     for epoch in range(1, epochs + 1):
         indices = rng.permutation(n_samples)
-        X_shuf = X_train[indices]
+        X_shuf = augment_shift(X_train[indices], rng)
         y_shuf_oh = y_train_oh[indices]
 
         for start in range(0, n_samples, batch_size):
@@ -65,70 +124,66 @@ def main():
             # Forward pass
             z1 = xb @ W1 + b1
             a1 = relu(z1)
-            logits = a1 @ W2 + b2
+            z2 = a1 @ W2 + b2
+            a2 = relu(z2)
+            logits = a2 @ W3 + b3
             probs = softmax(logits)
 
-            # Backpropagation (softmax + cross-entropy combined gradient)
+            # Backpropagation
             d_logits = (probs - yb) / m
-            dW2 = a1.T @ d_logits
-            db2 = np.sum(d_logits, axis=0, keepdims=True)
+            dW3 = a2.T @ d_logits
+            db3 = np.sum(d_logits, axis=0, keepdims=True)
 
-            d_a1 = d_logits @ W2.T
-            d_z1 = d_a1 * (z1 > 0).astype(np.float64)
+            d_a2 = d_logits @ W3.T
+            d_z2 = d_a2 * (z2 > 0)
+            dW2 = a1.T @ d_z2
+            db2 = np.sum(d_z2, axis=0, keepdims=True)
+
+            d_a1 = d_z2 @ W2.T
+            d_z1 = d_a1 * (z1 > 0)
             dW1 = xb.T @ d_z1
             db1 = np.sum(d_z1, axis=0, keepdims=True)
 
-            # Parameter update
+            W3 -= learning_rate * dW3
+            b3 -= learning_rate * db3
             W2 -= learning_rate * dW2
             b2 -= learning_rate * db2
             W1 -= learning_rate * dW1
             b1 -= learning_rate * db1
 
-        if epoch % 50 == 0 or epoch == 1:
-            train_probs = softmax(relu(X_train @ W1 + b1) @ W2 + b2)
-            test_probs = softmax(relu(X_test @ W1 + b1) @ W2 + b2)
-            train_loss = cross_entropy_loss(train_probs, y_train_oh)
+        if epoch % 5 == 0 or epoch == 1:
+            test_a1 = relu(X_test @ W1 + b1)
+            test_a2 = relu(test_a1 @ W2 + b2)
+            test_probs = softmax(test_a2 @ W3 + b3)
             test_acc = np.mean(np.argmax(test_probs, axis=1) == y_test)
-            print(
-                f"Epoch {epoch:3d}/{epochs} | "
-                f"Train Loss: {train_loss:.4f} | "
-                f"Test Acc: {test_acc * 100:.2f}%"
-            )
+            print(f"Epoch {epoch:2d}/{epochs} | Test Acc: {test_acc * 100:.2f}%")
 
-    # 4. Export weights, biases, and a couple of sample test digits to model/weights.json
     out_dir = Path("model")
     out_dir.mkdir(exist_ok=True)
 
-    sample_indices = [0, 1, 2, 3, 4]
-    samples = [
-        {
-            "label": int(y_test[idx]),
-            "pixels": [round(float(v), 4) for v in X_test[idx]],
-        }
-        for idx in sample_indices
-    ]
-
     payload = {
         "architecture": {
+            "grid_size": 16,
             "input": input_dim,
-            "hidden": hidden_dim,
+            "hidden1": h1_dim,
+            "hidden2": h2_dim,
             "output": num_classes,
             "activation": "relu",
             "output_activation": "softmax",
         },
         "labels": [str(i) for i in range(num_classes)],
-        "W1": [[round(float(v), 6) for v in row] for row in W1],
-        "b1": [round(float(v), 6) for v in b1[0]],
-        "W2": [[round(float(v), 6) for v in row] for row in W2],
-        "b2": [round(float(v), 6) for v in b2[0]],
-        "samples": samples,
+        "W1": [[round(float(v), 5) for v in row] for row in W1],
+        "b1": [round(float(v), 5) for v in b1[0]],
+        "W2": [[round(float(v), 5) for v in row] for row in W2],
+        "b2": [round(float(v), 5) for v in b2[0]],
+        "W3": [[round(float(v), 5) for v in row] for row in W3],
+        "b3": [round(float(v), 5) for v in b3[0]],
     }
 
     out_path = out_dir / "weights.json"
     out_path.write_text(json.dumps(payload), encoding="utf-8")
-    print(f"Saved trained weights to {out_path} ({out_path.stat().st_size / 1024:.1f} KB)")
+    print(f"Saved upgraded model to {out_path} ({out_path.stat().st_size / 1024:.1f} KB)")
 
 
 if __name__ == "__main__":
     main()
-    

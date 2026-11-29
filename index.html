@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Handwriting NN Lab — Phase 3</title>
+  <title>Handwriting NN Lab — 16×16 MNIST Model</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <main class="app">
     <header class="app-header">
       <h1>Handwriting NN Lab</h1>
-      <p class="subtitle">Phase 3: Neural Network &amp; Step-by-Step Math Visualizer (0–9 + Doodle Guard)</p>
+      <p class="subtitle">16×16 MNIST Network (256 → 64 → 32 → 10) · Step-by-Step Math &amp; Doodle Guard</p>
     </header>
 
     <section class="workspace">
@@ -33,8 +33,8 @@
 
         <div class="mini-previews">
           <div class="preview-block">
-            <h3>Normalized 8×8 Input</h3>
-            <canvas id="previewCanvas" width="128" height="128" aria-label="Normalized 8x8 preview"></canvas>
+            <h3>Normalized 16×16 Input</h3>
+            <canvas id="previewCanvas" width="128" height="128" aria-label="Normalized 16x16 preview"></canvas>
           </div>
           <div class="preview-block">
             <h3>Class Probabilities</h3>
@@ -50,7 +50,7 @@
           <h2>AI Guess &amp; Math Steps</h2>
           <div class="step-controls">
             <button type="button" id="prevStepBtn" class="step-btn" disabled>← Prev</button>
-            <span id="stepIndicator" class="step-badge">Step 0 / 3</span>
+            <span id="stepIndicator" class="step-badge">Step 0 / 4</span>
             <button type="button" id="nextStepBtn" class="step-btn" disabled>Next →</button>
           </div>
         </div>
@@ -60,17 +60,18 @@
         </div>
 
         <div class="net-block">
-          <h3>Network Activation Flow (64 → 32 ReLU → 10 Softmax)</h3>
-          <canvas id="netCanvas" width="460" height="170" aria-label="Neural network visualization"></canvas>
+          <h3>Network Activation Flow (256 → 64 ReLU → 32 ReLU → 10 Softmax)</h3>
+          <canvas id="netCanvas" width="520" height="180" aria-label="Neural network visualization"></canvas>
         </div>
 
         <div id="mathStepBox" class="math-box">
           <div class="math-title">Waiting for input</div>
           <p class="muted-small">
-            Once you submit a drawing, you can step through:
-            <strong>(1)</strong> Input vector <code>x</code>,
-            <strong>(2)</strong> Hidden layer <code>z¹ = W¹x + b¹</code> &amp; <code>ReLU(z¹)</code>, and
-            <strong>(3)</strong> Output logits &amp; <code>Softmax</code> probabilities.
+            Submit a digit to step through:
+            <strong>(1)</strong> Normalized 16×16 vector <code>x</code>,
+            <strong>(2)</strong> Layer 1 (64 ReLU),
+            <strong>(3)</strong> Layer 2 (32 ReLU), and
+            <strong>(4)</strong> Output logits &amp; <code>Softmax</code>.
           </p>
         </div>
       </aside>
