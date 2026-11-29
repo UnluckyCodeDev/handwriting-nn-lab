@@ -1,0 +1,10 @@
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
