@@ -18,6 +18,7 @@ const brushSizeValue = document.getElementById("brushSizeValue");
 const toolSelect = document.getElementById("toolSelect");
 const clearBtn = document.getElementById("clearBtn");
 const submitBtn = document.getElementById("submitBtn");
+const resetZoomBtn = document.getElementById("resetZoomBtn");
 const replayAnimBtn = document.getElementById("replayAnimBtn");
 const guessOutput = document.getElementById("guessOutput");
 const strokeMeta = document.getElementById("strokeMeta");
@@ -32,6 +33,10 @@ const GRID_SIZE = 16;
 const ACTIVE_SIZE = Math.min(drawCanvas.width, drawCanvas.height); // 340
 const ACTIVE_X = (drawCanvas.width - ACTIVE_SIZE) / 2; // 110
 const ACTIVE_Y = (drawCanvas.height - ACTIVE_SIZE) / 2; // 0
+
+// Network visualizer camera constraints (clamped so zoom never goes too deep or out)
+const MIN_ZOOM = 1.0;
+const MAX_ZOOM = 4.5;
 
 const TOOL_PRESETS = {
   pen: {
@@ -66,7 +71,18 @@ let hoverPressure = 0.5;
 let modelData = null;
 
 let lastRun = null;
+let currentWaveProgress = 1;
 let animFrameId = null;
+
+// Network visualizer zoom & pan state
+let netZoom = 1.0;
+let netPanX = 0.0;
+let netPanY = 0.0;
+let isNetDragging = false;
+let lastNetDragPt = null;
+const activeNetPointers = new Map();
+let pinchStartDist = null;
+let pinchStartMid = null;
 
 inkCtx.lineCap = "round";
 inkCtx.lineJoin = "round";
@@ -163,14 +179,69 @@ function applyInkStyle(pointerType, pressure) {
   inkCtx.lineWidth = getEffectiveBrushSize(pointerType, pressure);
 }
 
-function getCanvasCoords(event) {
-  const rect = drawCanvas.getBoundingClientRect();
-  const scaleX = drawCanvas.width / rect.width;
-  const scaleY = drawCanvas.height / rect.height;
+function getCanvasCoords(canvasEl, event) {
+  const rect = canvasEl.getBoundingClientRect();
+  const scaleX = canvasEl.width / Math.max(1, rect.width);
+  const scaleY = canvasEl.height / Math.max(1, rect.height);
   return {
     x: (event.clientX - rect.left) * scaleX,
     y: (event.clientY - rect.top) * scaleY,
   };
+}
+
+function clampNetPan() {
+  const w = netCanvas.width;
+  const h = netCanvas.height;
+  // Keep pan bounded so the network stays reachable within the viewport
+  const maxPanX = Math.max(0, (w * netZoom) * 0.65);
+  const maxPanY = Math.max(0, (h * netZoom) * 0.65);
+  netPanX = Math.max(-maxPanX, Math.min(maxPanX, netPanX));
+  netPanY = Math.max(-maxPanY, Math.min(maxPanY, netPanY));
+}
+
+function syncResetZoomButton() {
+  const hasTransform =
+    Math.abs(netZoom - 1.0) > 0.005 || Math.abs(netPanX) > 0.5 || Math.abs(netPanY) > 0.5;
+  resetZoomBtn.disabled = !hasTransform;
+}
+
+function resetNetView() {
+  netZoom = 1.0;
+  netPanX = 0.0;
+  netPanY = 0.0;
+  isNetDragging = false;
+  lastNetDragPt = null;
+  pinchStartDist = null;
+  pinchStartMid = null;
+  netCanvas.classList.remove("grabbing");
+  syncResetZoomButton();
+  drawNetworkScene(lastRun, currentWaveProgress);
+}
+
+function zoomNetAt(anchorX, anchorY, zoomFactor) {
+  const prevZoom = netZoom;
+  const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prevZoom * zoomFactor));
+  if (Math.abs(nextZoom - prevZoom) < 1e-5) return;
+
+  // Keep the canvas point under (anchorX, anchorY) fixed during zoom:
+  // screenPt = pan + worldPt * zoom  =>  worldPt = (screenPt - pan) / zoom
+  const worldX = (anchorX - netPanX) / prevZoom;
+  const worldY = (anchorY - netPanY) / prevZoom;
+
+  netZoom = nextZoom;
+  netPanX = anchorX - worldX * nextZoom;
+  netPanY = anchorY - worldY * nextZoom;
+
+  if (netZoom <= MIN_ZOOM + 0.001) {
+    netZoom = MIN_ZOOM;
+    netPanX = 0;
+    netPanY = 0;
+  } else {
+    clampNetPan();
+  }
+
+  syncResetZoomButton();
+  drawNetworkScene(lastRun, currentWaveProgress);
 }
 
 function updateMeta() {
@@ -187,6 +258,7 @@ function cancelAnimation() {
 function resetInspector() {
   cancelAnimation();
   lastRun = null;
+  currentWaveProgress = 1;
   replayAnimBtn.disabled = true;
   activeZoneNote.textContent = `Active zone: center ${ACTIVE_SIZE}×${ACTIVE_SIZE} square`;
   guessOutput.classList.remove("doodle");
@@ -197,6 +269,7 @@ function resetInspector() {
       Submit a single digit (<strong>0–9</strong>) to view all four steps with LaTeX formulas and code.
     </p>
   `;
+  resetNetView();
   netCtx.clearRect(0, 0, netCanvas.width, netCanvas.height);
 }
 
@@ -244,6 +317,130 @@ toolSelect.addEventListener("change", () => {
   redrawDisplayCanvas();
 });
 
+resetZoomBtn.addEventListener("click", resetNetView);
+
+// ---------- NETWORK VISUALIZER ZOOM & PAN (MOUSE WHEEL + LEFT DRAG + TOUCH PINCH/PAN) ----------
+netCanvas.addEventListener(
+  "wheel",
+  (event) => {
+    event.preventDefault();
+    const pt = getCanvasCoords(netCanvas, event);
+    const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
+    zoomNetAt(pt.x, pt.y, factor);
+  },
+  { passive: false }
+);
+
+function getPinchMetrics() {
+  const pts = Array.from(activeNetPointers.values());
+  if (pts.length < 2) return null;
+  const [p1, p2] = pts;
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  return {
+    dist: Math.max(1, Math.hypot(dx, dy)),
+    midX: (p1.x + p2.x) / 2,
+    midY: (p1.y + p2.y) / 2,
+  };
+}
+
+netCanvas.addEventListener("pointerdown", (event) => {
+  // Only left-click for mouse, or any touch/pen pointer
+  if (event.pointerType === "mouse" && event.button !== 0) return;
+
+  event.preventDefault();
+  netCanvas.setPointerCapture(event.pointerId);
+  const pt = getCanvasCoords(netCanvas, event);
+  activeNetPointers.set(event.pointerId, pt);
+
+  if (activeNetPointers.size >= 2) {
+    isNetDragging = false;
+    lastNetDragPt = null;
+    const metrics = getPinchMetrics();
+    if (metrics) {
+      pinchStartDist = metrics.dist;
+      pinchStartMid = { x: metrics.midX, y: metrics.midY };
+    }
+  } else {
+    isNetDragging = true;
+    lastNetDragPt = pt;
+    netCanvas.classList.add("grabbing");
+  }
+});
+
+netCanvas.addEventListener("pointermove", (event) => {
+  if (!activeNetPointers.has(event.pointerId)) return;
+  event.preventDefault();
+
+  const pt = getCanvasCoords(netCanvas, event);
+  activeNetPointers.set(event.pointerId, pt);
+
+  if (activeNetPointers.size >= 2) {
+    const metrics = getPinchMetrics();
+    if (!metrics) return;
+
+    if (!pinchStartDist || !pinchStartMid) {
+      pinchStartDist = metrics.dist;
+      pinchStartMid = { x: metrics.midX, y: metrics.midY };
+      return;
+    }
+
+    const scaleRatio = metrics.dist / pinchStartDist;
+    const panDeltaX = metrics.midX - pinchStartMid.x;
+    const panDeltaY = metrics.midY - pinchStartMid.y;
+
+    if (Math.abs(scaleRatio - 1) > 0.005) {
+      zoomNetAt(metrics.midX, metrics.midY, scaleRatio);
+    }
+    if (Math.abs(panDeltaX) > 0.2 || Math.abs(panDeltaY) > 0.2) {
+      netPanX += panDeltaX;
+      netPanY += panDeltaY;
+      clampNetPan();
+      syncResetZoomButton();
+      drawNetworkScene(lastRun, currentWaveProgress);
+    }
+
+    pinchStartDist = metrics.dist;
+    pinchStartMid = { x: metrics.midX, y: metrics.midY };
+    return;
+  }
+
+  if (isNetDragging && lastNetDragPt && netZoom > MIN_ZOOM + 0.001) {
+    netPanX += pt.x - lastNetDragPt.x;
+    netPanY += pt.y - lastNetDragPt.y;
+    clampNetPan();
+    syncResetZoomButton();
+    drawNetworkScene(lastRun, currentWaveProgress);
+  }
+  lastNetDragPt = pt;
+});
+
+function handleNetPointerEnd(event) {
+  if (netCanvas.hasPointerCapture(event.pointerId)) {
+    netCanvas.releasePointerCapture(event.pointerId);
+  }
+  activeNetPointers.delete(event.pointerId);
+
+  if (activeNetPointers.size < 2) {
+    pinchStartDist = null;
+    pinchStartMid = null;
+  }
+
+  if (activeNetPointers.size === 1) {
+    const remaining = Array.from(activeNetPointers.values())[0];
+    lastNetDragPt = { ...remaining };
+    isNetDragging = true;
+  } else if (activeNetPointers.size === 0) {
+    isNetDragging = false;
+    lastNetDragPt = null;
+    netCanvas.classList.remove("grabbing");
+  }
+}
+
+netCanvas.addEventListener("pointerup", handleNetPointerEnd);
+netCanvas.addEventListener("pointercancel", handleNetPointerEnd);
+
+// ---------- DRAWING CANVAS POINTER EVENTS ----------
 drawCanvas.addEventListener("pointerdown", (event) => {
   event.preventDefault();
   drawCanvas.setPointerCapture(event.pointerId);
@@ -255,7 +452,7 @@ drawCanvas.addEventListener("pointerdown", (event) => {
   updateMeta();
 
   applyInkStyle(event.pointerType, event.pressure);
-  lastPoint = getCanvasCoords(event);
+  lastPoint = getCanvasCoords(drawCanvas, event);
   hoverPoint = lastPoint;
 
   inkCtx.beginPath();
@@ -278,7 +475,7 @@ drawCanvas.addEventListener("pointerdown", (event) => {
 });
 
 drawCanvas.addEventListener("pointermove", (event) => {
-  const pt = getCanvasCoords(event);
+  const pt = getCanvasCoords(drawCanvas, event);
   if (event.pointerType) {
     lastPointerType = event.pointerType;
   }
@@ -565,6 +762,7 @@ function evenlySpacedY(count, topPad, bottomPad, height) {
 }
 
 function drawNetworkScene(run, waveProgress = 1) {
+  currentWaveProgress = waveProgress;
   const w = netCanvas.width;
   const h = netCanvas.height;
   netCtx.clearRect(0, 0, w, h);
@@ -573,6 +771,14 @@ function drawNetworkScene(run, waveProgress = 1) {
 
   const { x, a1, a2, probs } = run;
   const { W1, W2, W3, labels } = modelData;
+
+  // Dampen stroke/dot growth slightly at high zoom so pathways stay crisp & distinct
+  const strokeBoost = 1 + (netZoom - 1) * 0.35;
+  const radiusScale = 1 / Math.pow(netZoom, 0.32);
+
+  netCtx.save();
+  netCtx.translate(netPanX, netPanY);
+  netCtx.scale(netZoom, netZoom);
 
   const inputCenterX = 38;
   const h1X = 132;
@@ -602,7 +808,7 @@ function drawNetworkScene(run, waveProgress = 1) {
         wVal >= 0
           ? `rgba(56, 189, 248, ${Math.min(0.45, s * 0.38) * g1})`
           : `rgba(248, 81, 73, ${Math.min(0.32, s * 0.25) * g1})`;
-      netCtx.lineWidth = Math.min(1.5, s * 1.1);
+      netCtx.lineWidth = Math.min(2.6, s * 1.1 * strokeBoost);
       netCtx.beginPath();
       netCtx.moveTo(ix, iy);
       netCtx.lineTo(h1X, h1Ys[j]);
@@ -621,7 +827,7 @@ function drawNetworkScene(run, waveProgress = 1) {
         wVal >= 0
           ? `rgba(56, 189, 248, ${Math.min(0.55, s * 0.5) * g2})`
           : `rgba(248, 81, 73, ${Math.min(0.42, s * 0.35) * g2})`;
-      netCtx.lineWidth = Math.min(1.8, s * 1.4);
+      netCtx.lineWidth = Math.min(3.2, s * 1.4 * strokeBoost);
       netCtx.beginPath();
       netCtx.moveTo(h1X, h1Ys[j]);
       netCtx.lineTo(h2X, h2Ys[k]);
@@ -640,7 +846,7 @@ function drawNetworkScene(run, waveProgress = 1) {
         wVal >= 0
           ? `rgba(63, 185, 80, ${Math.min(0.7, s * 0.62) * g3})`
           : `rgba(248, 81, 73, ${Math.min(0.45, s * 0.38) * g3})`;
-      netCtx.lineWidth = Math.min(2.2, s * 1.8);
+      netCtx.lineWidth = Math.min(3.8, s * 1.8 * strokeBoost);
       netCtx.beginPath();
       netCtx.moveTo(h2X, h2Ys[k]);
       netCtx.lineTo(outX, outYs[m]);
@@ -652,8 +858,8 @@ function drawNetworkScene(run, waveProgress = 1) {
   netCtx.font = "10px ui-monospace, monospace";
   netCtx.textAlign = "center";
   netCtx.fillText("16×16", inputCenterX, 11);
-  netCtx.fillText("H1(64)", h1X, 11);
-  netCtx.fillText("H2(32)", h2X, 11);
+  netCtx.fillText(`H1(${a1.length})`, h1X, 11);
+  netCtx.fillText(`H2(${a2.length})`, h2X, 11);
   netCtx.fillText("Out", outX + 26, 11);
 
   const gridBox = 44;
@@ -670,8 +876,9 @@ function drawNetworkScene(run, waveProgress = 1) {
   h1Ys.forEach((ny, j) => {
     const active = a1[j] > 0;
     const norm = active ? Math.min(1, a1[j] / maxA1) : 0;
+    const baseR = active ? 1.7 + norm * 0.5 : 1.25;
     netCtx.beginPath();
-    netCtx.arc(h1X, ny, active ? 1.7 + norm * 0.5 : 1.25, 0, Math.PI * 2);
+    netCtx.arc(h1X, ny, Math.max(0.75, baseR * radiusScale), 0, Math.PI * 2);
     netCtx.fillStyle = active
       ? `rgba(56, 189, 248, ${0.35 + norm * 0.65})`
       : "rgba(139, 148, 158, 0.3)";
@@ -681,8 +888,9 @@ function drawNetworkScene(run, waveProgress = 1) {
   h2Ys.forEach((ny, k) => {
     const active = a2[k] > 0;
     const norm = active ? Math.min(1, a2[k] / maxA2) : 0;
+    const baseR = active ? 2.2 + norm * 0.85 : 1.7;
     netCtx.beginPath();
-    netCtx.arc(h2X, ny, active ? 2.2 + norm * 0.85 : 1.7, 0, Math.PI * 2);
+    netCtx.arc(h2X, ny, Math.max(0.95, baseR * radiusScale), 0, Math.PI * 2);
     netCtx.fillStyle = active
       ? `rgba(56, 189, 248, ${0.4 + norm * 0.6})`
       : "rgba(139, 148, 158, 0.35)";
@@ -692,8 +900,9 @@ function drawNetworkScene(run, waveProgress = 1) {
   netCtx.textAlign = "left";
   outYs.forEach((ny, m) => {
     const p = probs[m];
+    const baseR = 3.0 + p * 2.8;
     netCtx.beginPath();
-    netCtx.arc(outX, ny, 3.0 + p * 2.8, 0, Math.PI * 2);
+    netCtx.arc(outX, ny, Math.max(1.4, baseR * radiusScale), 0, Math.PI * 2);
     netCtx.fillStyle =
       waveProgress >= 0.85 && p > 0.25
         ? `rgba(63, 185, 80, ${0.5 + p * 0.5})`
@@ -704,6 +913,8 @@ function drawNetworkScene(run, waveProgress = 1) {
     netCtx.font = "10.5px ui-monospace, monospace";
     netCtx.fillText(`${labels[m]} ${(p * 100).toFixed(0)}%`, outX + 9, ny + 3.5);
   });
+
+  netCtx.restore();
 }
 
 function playThinkingAnimation(run, onComplete) {
@@ -862,5 +1073,6 @@ submitBtn.addEventListener("click", () => {
   });
 });
 
+syncResetZoomButton();
 redrawDisplayCanvas();
 loadModel();

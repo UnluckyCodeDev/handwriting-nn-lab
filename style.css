@@ -78,6 +78,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 13px 20px;
   border-bottom: 1px solid var(--line-subtle);
 }
@@ -89,13 +90,19 @@ body {
   color: var(--text-dim);
 }
 
+.sidebar-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
 .mini-btn {
   background: transparent;
   color: var(--accent);
   border: 1px solid var(--line-strong);
   border-radius: 5px;
-  padding: 4px 12px;
-  font-size: 0.8rem;
+  padding: 4px 10px;
+  font-size: 0.78rem;
   font-weight: 600;
   cursor: pointer;
   font-family: var(--font-ui);
@@ -144,6 +151,12 @@ body {
   background: #080b10;
   border: 1px solid var(--line-subtle);
   border-radius: 6px;
+  touch-action: none;
+  cursor: grab;
+}
+
+#netCanvas.grabbing {
+  cursor: grabbing;
 }
 
 .status-line {
