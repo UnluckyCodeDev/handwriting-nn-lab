@@ -1,188 +1,291 @@
 import json
+import math
+import os
+import random
 from pathlib import Path
+
 import numpy as np
-from sklearn.datasets import fetch_openml
-from sklearn.model_selection import train_test_split
+from PIL import Image, ImageFilter
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+from torchvision import datasets, transforms
 
 
-def relu(z):
-    return np.maximum(0.0, z)
+def set_seed(seed: int = 42) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
-def softmax(logits):
-    shifted = logits - np.max(logits, axis=1, keepdims=True)
-    exp_vals = np.exp(shifted)
-    return exp_vals / np.sum(exp_vals, axis=1, keepdims=True)
-
-
-def cross_entropy_loss(probs, y_one_hot):
-    eps = 1e-12
-    clipped = np.clip(probs, eps, 1.0 - eps)
-    return -np.mean(np.sum(y_one_hot * np.log(clipped), axis=1))
-
-
-def downsample_28_to_16(images_28):
+def preprocess_like_canvas_16x16(pil_gray_28: Image.Image) -> np.ndarray:
     """
-    Bilinear-like area resize from (N, 28, 28) to (N, 16, 16) using pure NumPy.
+    Mirrors app.js extractCenteredSquare16x16() on a white-background square:
+    - Finds ink where luminance < 0.86 (on white bg = 255, dark ink = low value)
+    - Adds padding, fits longest side into 12px inside a 16x16 grid
+    - Applies (1 - lum)^0.78 darkness, shifts center-of-mass toward (7.5, 7.5), normalizes by peak
     """
-    n = images_28.shape[0]
-    src_coords = np.linspace(0, 27, 16)
-    x0 = np.floor(src_coords).astype(int)
-    x1 = np.minimum(x0 + 1, 27)
-    wx = src_coords - x0
+    grid_size = 16
+    # Upscale 28x28 to a 340x340 virtual square so padding/rounding behaves similarly to app.js
+    sq = pil_gray_28.convert("L").resize((340, 340), Image.Resampling.BILINEAR)
+    arr = np.asarray(sq, dtype=np.float32) / 255.0
 
-    # Interpolate rows then columns
-    row_interp = (
-        images_28[:, x0, :] * (1.0 - wx)[None, :, None]
-        + images_28[:, x1, :] * wx[None, :, None]
+    ys, xs = np.where(arr < 0.86)
+    if len(xs) == 0 or len(ys) == 0:
+        return np.zeros(grid_size * grid_size, dtype=np.float32)
+
+    pad = 16
+    min_x = max(0, int(xs.min()) - pad)
+    min_y = max(0, int(ys.min()) - pad)
+    max_x = min(339, int(xs.max()) + pad)
+    max_y = min(339, int(ys.max()) + pad)
+
+    box_w = max(1, max_x - min_x + 1)
+    box_h = max(1, max_y - min_y + 1)
+
+    cropped = sq.crop((min_x, min_y, max_x + 1, max_y + 1))
+
+    target_box = 12.0
+    scale = min(target_box / box_w, target_box / box_h)
+    draw_w = max(1, int(round(box_w * scale)))
+    draw_h = max(1, int(round(box_h * scale)))
+    start_x = int(round((grid_size - draw_w) / 2.0))
+    start_y = int(round((grid_size - draw_h) / 2.0))
+
+    canvas16 = Image.new("L", (grid_size, grid_size), color=255)
+    resized = cropped.resize((draw_w, draw_h), Image.Resampling.BILINEAR)
+    canvas16.paste(resized, (start_x, start_y))
+
+    lum16 = np.asarray(canvas16, dtype=np.float32) / 255.0
+    darkness = np.clip(np.power(np.clip(1.0 - lum16, 0.0, 1.0), 0.78), 0.0, 1.0)
+
+    total_mass = float(darkness.sum())
+    centered = np.zeros_like(darkness)
+    if total_mass > 1e-6:
+        yy, xx = np.mgrid[0:grid_size, 0:grid_size]
+        cx = float((xx * darkness).sum()) / total_mass
+        cy = float((yy * darkness).sum()) / total_mass
+        shift_x = int(round(7.5 - cx))
+        shift_y = int(round(7.5 - cy))
+
+        for r in range(grid_size):
+            for c in range(grid_size):
+                nr = r + shift_y
+                nc = c + shift_x
+                if 0 <= nr < grid_size and 0 <= nc < grid_size:
+                    centered[nr, nc] = darkness[r, c]
+
+    peak = float(centered.max())
+    if peak > 0.0:
+        centered = centered / peak
+
+    return centered.reshape(-1).astype(np.float32)
+
+
+def augment_pil_digit(img_white_bg: Image.Image, rng: random.Random) -> Image.Image:
+    """Applies realistic tilt, mild shear/shift, and stroke weight variations on white background."""
+    out = img_white_bg.copy()
+
+    # Tilt range: +-22 deg helps tilted '6', '7', '2', '3', '9' without flipping labels
+    angle = rng.uniform(-22.0, 22.0)
+    shift_x = rng.uniform(-2.2, 2.2)
+    shift_y = rng.uniform(-2.2, 2.2)
+    scale = rng.uniform(0.90, 1.12)
+
+    w, h = out.size
+    cx, cy = w / 2.0, h / 2.0
+    rad = math.radians(angle)
+    cos_a = math.cos(rad) / scale
+    sin_a = math.sin(rad) / scale
+
+    # Affine inverse mapping around center + translation
+    a = cos_a
+    b = sin_a
+    c = cx - a * cx - b * cy - shift_x
+    d = -sin_a
+    e = cos_a
+    f = cy - d * cx - e * cy - shift_y
+
+    out = out.transform(
+        (w, h),
+        Image.Transform.AFFINE,
+        (a, b, c, d, e, f),
+        resample=Image.Resampling.BILINEAR,
+        fillcolor=255,
     )
-    out = (
-        row_interp[:, :, x0] * (1.0 - wx)[None, None, :]
-        + row_interp[:, :, x1] * wx[None, None, :]
+
+    # Simulate thicker or slightly softer strokes (dark pixels = ink < 255)
+    mode = rng.choice(["none", "thicker", "thinner", "soft"])
+    if mode == "thicker":
+        # MinFilter on grayscale makes dark ink thicker
+        out = out.filter(ImageFilter.MinFilter(size=3))
+    elif mode == "thinner":
+        out = out.filter(ImageFilter.MaxFilter(size=3))
+    elif mode == "soft":
+        out = out.filter(ImageFilter.GaussianBlur(radius=rng.uniform(0.4, 0.9)))
+
+    return out
+
+
+def build_dataset(augment_copies_per_sample: int = 4, seed: int = 42):
+    rng = random.Random(seed)
+    data_dir = Path("./data")
+    train_ds = datasets.MNIST(root=data_dir, train=True, download=True)
+    test_ds = datasets.MNIST(root=data_dir, train=False, download=True)
+
+    X_train_list, y_train_list = [], []
+    for img_mnist, label in train_ds:
+        # MNIST has white digit on black bg; convert to black digit on white bg for parity with canvas
+        white_bg = Image.fromarray(255 - np.asarray(img_mnist, dtype=np.uint8), mode="L")
+
+        # Original preprocessed sample
+        X_train_list.append(preprocess_like_canvas_16x16(white_bg))
+        y_train_list.append(int(label))
+
+        # Augmented tilt / stroke samples
+        for _ in range(augment_copies_per_sample):
+            aug_img = augment_pil_digit(white_bg, rng)
+            X_train_list.append(preprocess_like_canvas_16x16(aug_img))
+            y_train_list.append(int(label))
+
+    X_test_list, y_test_list = [], []
+    for img_mnist, label in test_ds:
+        white_bg = Image.fromarray(255 - np.asarray(img_mnist, dtype=np.uint8), mode="L")
+        X_test_list.append(preprocess_like_canvas_16x16(white_bg))
+        y_test_list.append(int(label))
+
+    # Also evaluate on tilted test set to measure tilt robustness directly
+    X_tilt_list, y_tilt_list = [], []
+    for img_mnist, label in test_ds:
+        white_bg = Image.fromarray(255 - np.asarray(img_mnist, dtype=np.uint8), mode="L")
+        aug_img = augment_pil_digit(white_bg, rng)
+        X_tilt_list.append(preprocess_like_canvas_16x16(aug_img))
+        y_tilt_list.append(int(label))
+
+    return (
+        np.stack(X_train_list),
+        np.array(y_train_list, dtype=np.int64),
+        np.stack(X_test_list),
+        np.array(y_test_list, dtype=np.int64),
+        np.stack(X_tilt_list),
+        np.array(y_tilt_list, dtype=np.int64),
     )
-    return out.reshape(n, 256)
 
 
-def augment_shift(X_flat, rng):
+class DigitMLP(nn.Module):
     """
-    Randomly shift 16x16 images by -1, 0, or +1 pixel in x and y so the model
-    handles slightly off-center freehand drawings.
+    Matches app.js forward pass:
+    x (256) -> Linear1 + ReLU (h1) -> Linear2 + ReLU (h2) -> Linear3 (10)
     """
-    n = X_flat.shape[0]
-    imgs = X_flat.reshape(n, 16, 16)
-    shifted = np.zeros_like(imgs)
-    dx = rng.integers(-1, 2, size=n)
-    dy = rng.integers(-1, 2, size=n)
+    def __init__(self, h1_dim: int = 192, h2_dim: int = 96, dropout_p: float = 0.2):
+        super().__init__()
+        self.fc1 = nn.Linear(256, h1_dim)
+        self.drop1 = nn.Dropout(dropout_p)
+        self.fc2 = nn.Linear(h1_dim, h2_dim)
+        self.drop2 = nn.Dropout(dropout_p)
+        self.fc3 = nn.Linear(h2_dim, 10)
+        self.act = nn.ReLU()
 
-    for i in range(n):
-        sx, sy = int(dx[i]), int(dy[i])
-        src_x0 = max(0, -sx)
-        src_x1 = min(16, 16 - sx)
-        dst_x0 = max(0, sx)
-        dst_x1 = min(16, 16 + sx)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a1 = self.act(self.fc1(x))
+        a1 = self.drop1(a1)
+        a2 = self.act(self.fc2(a1))
+        a2 = self.drop2(a2)
+        return self.fc3(a2)
 
-        src_y0 = max(0, -sy)
-        src_y1 = min(16, 16 - sy)
-        dst_y0 = max(0, sy)
-        dst_y1 = min(16, 16 + sy)
 
-        shifted[i, dst_y0:dst_y1, dst_x0:dst_x1] = imgs[i, src_y0:src_y1, src_x0:src_x1]
-
-    return shifted.reshape(n, 256)
+def evaluate_acc(model: nn.Module, X: np.ndarray, y: np.ndarray, device: torch.device) -> float:
+    model.eval()
+    with torch.no_grad():
+        logits = model(torch.from_numpy(X).to(device))
+        preds = logits.argmax(dim=1).cpu().numpy()
+    return float((preds == y).mean())
 
 
 def main():
-    print("Fetching MNIST (70,000 handwritten digits)...")
-    mnist = fetch_openml("mnist_784", version=1, as_frame=False, parser="liac-arff")
-    X_28 = (mnist.data.astype(np.float32) / 255.0).reshape(-1, 28, 28)
-    y = mnist.target.astype(int)
+    set_seed(42)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
 
-    print("Downsampling 28x28 -> 16x16...")
-    X = downsample_28_to_16(X_28)
+    # Increase augment_copies_per_sample (e.g. 6 or 8) for even stronger tilt/thickness coverage
+    X_train, y_train, X_test, y_test, X_tilt, y_tilt = build_dataset(
+        augment_copies_per_sample=5, seed=42
+    )
+    print(f"Train samples: {len(X_train)} | Clean test: {len(X_test)} | Tilted test: {len(X_tilt)}")
 
-    # Normalize peak contrast per sample to [0, 1] so faint strokes match bold ones
-    max_vals = np.max(X, axis=1, keepdims=True)
-    X = np.where(max_vals > 0, X / max_vals, 0.0)
-
-    num_classes = 10
-    y_one_hot = np.eye(num_classes, dtype=np.float32)[y]
-
-    X_train, X_test, y_train, y_test, y_train_oh, y_test_oh = train_test_split(
-        X, y, y_one_hot, test_size=10000, random_state=42, stratify=y
+    train_loader = DataLoader(
+        TensorDataset(torch.from_numpy(X_train), torch.from_numpy(y_train)),
+        batch_size=256,
+        shuffle=True,
     )
 
-    rng = np.random.default_rng(42)
-    input_dim = 256  # 16x16
-    h1_dim = 64
-    h2_dim = 32
-
-    W1 = (rng.standard_normal((input_dim, h1_dim)) * np.sqrt(2.0 / input_dim)).astype(np.float32)
-    b1 = np.zeros((1, h1_dim), dtype=np.float32)
-
-    W2 = (rng.standard_normal((h1_dim, h2_dim)) * np.sqrt(2.0 / h1_dim)).astype(np.float32)
-    b2 = np.zeros((1, h2_dim), dtype=np.float32)
-
-    W3 = (rng.standard_normal((h2_dim, num_classes)) * np.sqrt(1.0 / h2_dim)).astype(np.float32)
-    b3 = np.zeros((1, num_classes), dtype=np.float32)
-
+    model = DigitMLP(h1_dim=192, h2_dim=96, dropout_p=0.2).to(device)
     epochs = 25
-    batch_size = 128
-    learning_rate = 0.08
-    n_samples = X_train.shape[0]
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.03)
+
+    best_score = -1.0
+    best_state = None
 
     for epoch in range(1, epochs + 1):
-        indices = rng.permutation(n_samples)
-        X_shuf = augment_shift(X_train[indices], rng)
-        y_shuf_oh = y_train_oh[indices]
+        model.train()
+        running_loss = 0.0
+        for bx, by in train_loader:
+            bx, by = bx.to(device), by.to(device)
+            optimizer.zero_grad()
+            out = model(bx)
+            loss = criterion(out, by)
+            loss.backward()
+            optimizer.step()
+            running_loss += float(loss.item()) * len(bx)
 
-        for start in range(0, n_samples, batch_size):
-            end = start + batch_size
-            xb = X_shuf[start:end]
-            yb = y_shuf_oh[start:end]
-            m = xb.shape[0]
+        scheduler.step()
+        avg_loss = running_loss / len(X_train)
+        clean_acc = evaluate_acc(model, X_test, y_test, device)
+        tilt_acc = evaluate_acc(model, X_tilt, y_tilt, device)
+        combined = 0.5 * clean_acc + 0.5 * tilt_acc
 
-            # Forward pass
-            z1 = xb @ W1 + b1
-            a1 = relu(z1)
-            z2 = a1 @ W2 + b2
-            a2 = relu(z2)
-            logits = a2 @ W3 + b3
-            probs = softmax(logits)
+        if combined > best_score:
+            best_score = combined
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
-            # Backpropagation
-            d_logits = (probs - yb) / m
-            dW3 = a2.T @ d_logits
-            db3 = np.sum(d_logits, axis=0, keepdims=True)
+        print(
+            f"Epoch {epoch:02d}/{epochs:02d} | loss={avg_loss:.4f} | "
+            f"clean_acc={clean_acc*100:.2f}% | tilt_acc={tilt_acc*100:.2f}%"
+        )
 
-            d_a2 = d_logits @ W3.T
-            d_z2 = d_a2 * (z2 > 0)
-            dW2 = a1.T @ d_z2
-            db2 = np.sum(d_z2, axis=0, keepdims=True)
+    assert best_state is not None
+    model.load_state_dict(best_state)
+    model.eval()
 
-            d_a1 = d_z2 @ W2.T
-            d_z1 = d_a1 * (z1 > 0)
-            dW1 = xb.T @ d_z1
-            db1 = np.sum(d_z1, axis=0, keepdims=True)
+    # Export weights matching app.js:
+    # z1[j] = b1[j] + sum_i x[i] * W1[i][j]  -> PyTorch fc1.weight is [h1, 256], so W1 = fc1.weight.T
+    W1 = model.fc1.weight.detach().cpu().numpy().T.tolist()
+    b1 = model.fc1.bias.detach().cpu().numpy().tolist()
+    W2 = model.fc2.weight.detach().cpu().numpy().T.tolist()
+    b2 = model.fc2.bias.detach().cpu().numpy().tolist()
+    W3 = model.fc3.weight.detach().cpu().numpy().T.tolist()
+    b3 = model.fc3.bias.detach().cpu().numpy().tolist()
+    labels = [str(i) for i in range(10)]
 
-            W3 -= learning_rate * dW3
-            b3 -= learning_rate * db3
-            W2 -= learning_rate * dW2
-            b2 -= learning_rate * db2
-            W1 -= learning_rate * dW1
-            b1 -= learning_rate * db1
-
-        if epoch % 5 == 0 or epoch == 1:
-            test_a1 = relu(X_test @ W1 + b1)
-            test_a2 = relu(test_a1 @ W2 + b2)
-            test_probs = softmax(test_a2 @ W3 + b3)
-            test_acc = np.mean(np.argmax(test_probs, axis=1) == y_test)
-            print(f"Epoch {epoch:2d}/{epochs} | Test Acc: {test_acc * 100:.2f}%")
-
-    out_dir = Path("model")
-    out_dir.mkdir(exist_ok=True)
-
+    out_path = Path("./model/weights.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "architecture": {
-            "grid_size": 16,
-            "input": input_dim,
-            "hidden1": h1_dim,
-            "hidden2": h2_dim,
-            "output": num_classes,
-            "activation": "relu",
-            "output_activation": "softmax",
-        },
-        "labels": [str(i) for i in range(num_classes)],
-        "W1": [[round(float(v), 5) for v in row] for row in W1],
-        "b1": [round(float(v), 5) for v in b1[0]],
-        "W2": [[round(float(v), 5) for v in row] for row in W2],
-        "b2": [round(float(v), 5) for v in b2[0]],
-        "W3": [[round(float(v), 5) for v in row] for row in W3],
-        "b3": [round(float(v), 5) for v in b3[0]],
+        "labels": labels,
+        "W1": W1,
+        "b1": b1,
+        "W2": W2,
+        "b2": b2,
+        "W3": W3,
+        "b3": b3,
     }
+    with out_path.open("w", encoding="utf-8") as f:
+        json.dump(payload, f)
 
-    out_path = out_dir / "weights.json"
-    out_path.write_text(json.dumps(payload), encoding="utf-8")
-    print(f"Saved upgraded model to {out_path} ({out_path.stat().st_size / 1024:.1f} KB)")
+    print(f"Saved upscaled weights to {out_path} ({out_path.stat().st_size / 1024:.1f} KB)")
 
 
 if __name__ == "__main__":
