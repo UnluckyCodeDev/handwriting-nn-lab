@@ -87,15 +87,35 @@ let pinchStartMid = null;
 inkCtx.lineCap = "round";
 inkCtx.lineJoin = "round";
 
+function syncNetCanvasResolution() {
+  const rect = netCanvas.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssW = Math.max(280, Math.round(rect.width || 380));
+  const cssH = Math.max(150, Math.round(rect.height || 250));
+  const targetW = Math.round(cssW * dpr);
+  const targetH = Math.round(cssH * dpr);
+
+  if (netCanvas.width !== targetW || netCanvas.height !== targetH) {
+    netCanvas.width = targetW;
+    netCanvas.height = targetH;
+    clampNetPan();
+    drawNetworkScene(lastRun, currentWaveProgress);
+  }
+}
+
 function renderLatex(texString) {
   if (window.katex && typeof window.katex.renderToString === "function") {
     try {
-      return window.katex.renderToString(texString, { throwOnError: false });
+      const html = window.katex.renderToString(texString, {
+        throwOnError: true,
+        strict: false,
+      });
+      return html;
     } catch (_) {
-      return texString;
+      return `<span class="katex-fallback">${texString}</span>`;
     }
   }
-  return texString;
+  return `<span class="katex-fallback">${texString}</span>`;
 }
 
 function renderInlineMath(htmlString) {
@@ -104,12 +124,22 @@ function renderInlineMath(htmlString) {
   }
   return htmlString.replace(/\$([^$\n]+?)\$/g, (_, tex) => {
     try {
-      return `<span class="inline-math">${window.katex.renderToString(tex, { throwOnError: false })}</span>`;
+      const rendered = window.katex.renderToString(tex, {
+        throwOnError: true,
+        strict: false,
+      });
+      return `<span class="inline-math">${rendered}</span>`;
     } catch (_) {
       return `$${tex}$`;
     }
   });
 }
+
+window.addEventListener("load", () => {
+  if (lastRun && modelData) {
+    renderAllSteps(lastRun);
+  }
+});
 
 function getEffectiveBrushSize(pointerType, pressure) {
   const preset = TOOL_PRESETS[currentTool];
@@ -192,9 +222,8 @@ function getCanvasCoords(canvasEl, event) {
 function clampNetPan() {
   const w = netCanvas.width;
   const h = netCanvas.height;
-  // Keep pan bounded so the network stays reachable within the viewport
-  const maxPanX = Math.max(0, (w * netZoom) * 0.65);
-  const maxPanY = Math.max(0, (h * netZoom) * 0.65);
+  const maxPanX = Math.max(0, w * netZoom * 0.65);
+  const maxPanY = Math.max(0, h * netZoom * 0.65);
   netPanX = Math.max(-maxPanX, Math.min(maxPanX, netPanX));
   netPanY = Math.max(-maxPanY, Math.min(maxPanY, netPanY));
 }
@@ -223,8 +252,6 @@ function zoomNetAt(anchorX, anchorY, zoomFactor) {
   const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, prevZoom * zoomFactor));
   if (Math.abs(nextZoom - prevZoom) < 1e-5) return;
 
-  // Keep the canvas point under (anchorX, anchorY) fixed during zoom:
-  // screenPt = pan + worldPt * zoom  =>  worldPt = (screenPt - pan) / zoom
   const worldX = (anchorX - netPanX) / prevZoom;
   const worldY = (anchorY - netPanY) / prevZoom;
 
@@ -345,7 +372,6 @@ function getPinchMetrics() {
 }
 
 netCanvas.addEventListener("pointerdown", (event) => {
-  // Only left-click for mouse, or any touch/pen pointer
   if (event.pointerType === "mouse" && event.button !== 0) return;
 
   event.preventDefault();
@@ -763,42 +789,55 @@ function evenlySpacedY(count, topPad, bottomPad, height) {
 
 function drawNetworkScene(run, waveProgress = 1) {
   currentWaveProgress = waveProgress;
-  const w = netCanvas.width;
-  const h = netCanvas.height;
-  netCtx.clearRect(0, 0, w, h);
+  const rect = netCanvas.getBoundingClientRect();
+  const cssW = Math.max(280, rect.width || 380);
+  const cssH = Math.max(150, rect.height || 250);
+  const dpr = netCanvas.width / cssW || 1;
 
-  if (!run || !modelData) return;
+  netCtx.save();
+  netCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  netCtx.clearRect(0, 0, cssW, cssH);
+
+  if (!run || !modelData) {
+    netCtx.restore();
+    return;
+  }
 
   const { x, a1, a2, probs } = run;
   const { W1, W2, W3, labels } = modelData;
 
-  // Dampen stroke/dot growth slightly at high zoom so pathways stay crisp & distinct
+  // Fixed-aspect / isotropic sizes in CSS pixels so 16x16, dots, and text never stretch
+  const gridBox = Math.min(44, Math.max(30, cssH * 0.18));
+  const labelColWidth = 54;
+  const leftPad = Math.max(28, gridBox / 2 + 10);
+  const usableSpan = Math.max(140, cssW - leftPad - labelColWidth);
+
+  const inputCenterX = leftPad;
+  const h1X = leftPad + usableSpan * 0.36;
+  const h2X = leftPad + usableSpan * 0.68;
+  const outX = leftPad + usableSpan;
+
   const strokeBoost = 1 + (netZoom - 1) * 0.35;
   const radiusScale = 1 / Math.pow(netZoom, 0.32);
 
-  netCtx.save();
   netCtx.translate(netPanX, netPanY);
   netCtx.scale(netZoom, netZoom);
 
-  const inputCenterX = 38;
-  const h1X = 132;
-  const h2X = 214;
-  const outX = 294;
-
-  const h1Ys = evenlySpacedY(a1.length, 20, 12, h);
-  const h2Ys = evenlySpacedY(a2.length, 24, 16, h);
-  const outYs = evenlySpacedY(probs.length, 26, 18, h);
+  const h1Ys = evenlySpacedY(a1.length, 18, 10, cssH);
+  const h2Ys = evenlySpacedY(a2.length, 22, 14, cssH);
+  const outYs = evenlySpacedY(probs.length, 24, 16, cssH);
 
   const maxA1 = Math.max(...a1, 0.001);
   const maxA2 = Math.max(...a2, 0.001);
 
+  // Pathways lengthen naturally as h1X, h2X, and outX spread across cssW
   const g1 = Math.max(0, Math.min(1, waveProgress * 3));
   for (let i = 0; i < x.length; i += 4) {
     if (x[i] < 0.35) continue;
     const row = Math.floor(i / GRID_SIZE);
     const col = i % GRID_SIZE;
-    const ix = inputCenterX - 20 + (col / (GRID_SIZE - 1)) * 40;
-    const iy = h / 2 - 20 + (row / (GRID_SIZE - 1)) * 40;
+    const ix = inputCenterX - gridBox / 2 + ((col + 0.5) / GRID_SIZE) * gridBox;
+    const iy = cssH / 2 - gridBox / 2 + ((row + 0.5) / GRID_SIZE) * gridBox;
 
     for (let j = 0; j < a1.length; j += 2) {
       const wVal = W1[i][j];
@@ -854,25 +893,33 @@ function drawNetworkScene(run, waveProgress = 1) {
     }
   }
 
+  // Headers & labels
   netCtx.fillStyle = "#8b949e";
   netCtx.font = "10px ui-monospace, monospace";
   netCtx.textAlign = "center";
   netCtx.fillText("16×16", inputCenterX, 11);
   netCtx.fillText(`H1(${a1.length})`, h1X, 11);
   netCtx.fillText(`H2(${a2.length})`, h2X, 11);
-  netCtx.fillText("Out", outX + 26, 11);
+  netCtx.fillText("Out", outX + 18, 11);
 
-  const gridBox = 44;
+  // Strict 1:1 square cells
   const cell = gridBox / GRID_SIZE;
-  const topY = (h - gridBox) / 2;
+  const topY = (cssH - gridBox) / 2;
+  const leftX = inputCenterX - gridBox / 2;
   for (let r = 0; r < GRID_SIZE; r++) {
     for (let c = 0; c < GRID_SIZE; c++) {
       const val = x[r * GRID_SIZE + c];
       netCtx.fillStyle = `rgba(230, 237, 243, ${0.1 + val * 0.9})`;
-      netCtx.fillRect(inputCenterX - gridBox / 2 + c * cell, topY + r * cell, cell - 0.3, cell - 0.3);
+      netCtx.fillRect(
+        leftX + c * cell,
+        topY + r * cell,
+        Math.max(1, cell - 0.3),
+        Math.max(1, cell - 0.3)
+      );
     }
   }
 
+  // Neuron dots (true circles)
   h1Ys.forEach((ny, j) => {
     const active = a1[j] > 0;
     const norm = active ? Math.min(1, a1[j] / maxA1) : 0;
@@ -918,6 +965,7 @@ function drawNetworkScene(run, waveProgress = 1) {
 }
 
 function playThinkingAnimation(run, onComplete) {
+  syncNetCanvasResolution();
   cancelAnimation();
   const durationMs = 700;
   const start = performance.now();
@@ -986,8 +1034,8 @@ function renderAllSteps(run) {
     </div>
 
     <div class="step-block">
-      <h3 class="step-heading">2. Hidden Layer 1 (256 → 64 ReLU)</h3>
-      <p class="step-explain">${renderInlineMath("Linear combination with parameters $\\theta_1 = (\\mathbf{W}^{(1)}, \\mathbf{b}^{(1)})$ followed by ReLU.")} Active: <strong>${activeH1}/64</strong>.</p>
+      <h3 class="step-heading">2. Hidden Layer 1 (256 → ${a1.length} ReLU)</h3>
+      <p class="step-explain">${renderInlineMath("Linear combination with parameters $\\theta_1 = (\\mathbf{W}^{(1)}, \\mathbf{b}^{(1)})$ followed by ReLU.")} Active: <strong>${activeH1}/${a1.length}</strong>.</p>
       <div class="latex-render">${renderLatex("\\mathbf{z}^{(1)} = \\mathbf{W}^{(1)}\\mathbf{x} + \\mathbf{b}^{(1)}, \\quad \\mathbf{a}^{(1)} = \\max(\\mathbf{0}, \\mathbf{z}^{(1)})")}</div>
       <div class="typed-formula">Typed: z1 = W1*x + b1;  a1 = max(0, z1)</div>
       <div class="code-line">z1 = xb @ W1 + b1;  a1 = np.maximum(0.0, z1)</div>
@@ -995,17 +1043,17 @@ function renderAllSteps(run) {
     </div>
 
     <div class="step-block">
-      <h3 class="step-heading">3. Hidden Layer 2 (64 → 32 ReLU)</h3>
-      <p class="step-explain">${renderInlineMath("Aggregates first-layer stroke features with $\\theta_2 = (\\mathbf{W}^{(2)}, \\mathbf{b}^{(2)})$.")} Active: <strong>${activeH2}/32</strong>.</p>
-      <div class="latex-render">${renderLatex("z_k^{(2)} = b_k^{(2)} + \\sum_{j=1}^{64} W_{j,k}^{(2)} a_j^{(1)}, \\quad a_k^{(2)} = \\max(0, z_k^{(2)})")}</div>
+      <h3 class="step-heading">3. Hidden Layer 2 (${a1.length} → ${a2.length} ReLU)</h3>
+      <p class="step-explain">${renderInlineMath("Aggregates first-layer stroke features with $\\theta_2 = (\\mathbf{W}^{(2)}, \\mathbf{b}^{(2)})$.")} Active: <strong>${activeH2}/${a2.length}</strong>.</p>
+      <div class="latex-render">${renderLatex(`z_k^{(2)} = b_k^{(2)} + \\sum_{j=1}^{${a1.length}} W_{j,k}^{(2)} a_j^{(1)}, \\quad a_k^{(2)} = \\max(0, z_k^{(2)})`)}</div>
       <div class="typed-formula">Typed: z2_k = b2_k + sum_j(W2_{j,k} * a1_j);  a2_k = max(0, z2_k)</div>
       <div class="code-line">z2 = a1 @ W2 + b2;  a2 = np.maximum(0.0, z2)</div>
       <ul class="calc-bullets">${topH2}</ul>
     </div>
 
     <div class="step-block">
-      <h3 class="step-heading">4. Output Logits &amp; Softmax (32 → 10)</h3>
-      <p class="step-explain">${renderInlineMath("Maps 32 features to logits $\\mathbf{z}^{(3)}$ and normalizes exponentials into probabilities.")}</p>
+      <h3 class="step-heading">4. Output Logits &amp; Softmax (${a2.length} → 10)</h3>
+      <p class="step-explain">${renderInlineMath("Maps ${a2.length} features to logits $\\mathbf{z}^{(3)}$ and normalizes exponentials into probabilities.")}</p>
       <div class="latex-render">${renderLatex("P(y = m \\mid \\mathbf{x}; \\theta) = \\frac{\\exp(z_m^{(3)})}{\\sum_{j=0}^{9} \\exp(z_j^{(3)})}")}</div>
       <div class="typed-formula">Typed: P(y = m) = exp(z3_m) / sum_j exp(z3_j)</div>
       <div class="code-line">logits = a2 @ W3 + b3;  probs = softmax(logits)</div>
@@ -1017,7 +1065,7 @@ function renderAllSteps(run) {
 replayAnimBtn.addEventListener("click", () => {
   if (!lastRun) return;
   playThinkingAnimation(lastRun, () => {
-    thinkingStatus.textContent = `Done — ${lastRun.a1.filter((v) => v > 0).length}/64 H1 & ${lastRun.a2.filter((v) => v > 0).length}/32 H2 active.`;
+    thinkingStatus.textContent = `Done — ${lastRun.a1.filter((v) => v > 0).length}/${lastRun.a1.length} H1 & ${lastRun.a2.filter((v) => v > 0).length}/${lastRun.a2.length} H2 active.`;
   });
 });
 
@@ -1048,7 +1096,7 @@ submitBtn.addEventListener("click", () => {
   guessOutput.innerHTML = "<em>Thinking through neural pathways…</em>";
 
   playThinkingAnimation(lastRun, () => {
-    thinkingStatus.textContent = `Done — ${lastRun.a1.filter((v) => v > 0).length}/64 H1 & ${lastRun.a2.filter((v) => v > 0).length}/32 H2 active.`;
+    thinkingStatus.textContent = `Done — ${lastRun.a1.filter((v) => v > 0).length}/${lastRun.a1.length} H1 & ${lastRun.a2.filter((v) => v > 0).length}/${lastRun.a2.length} H2 active.`;
     guessOutput.classList.toggle("doodle", check.isDoodle);
 
     if (check.isDoodle) {
@@ -1073,6 +1121,8 @@ submitBtn.addEventListener("click", () => {
   });
 });
 
+window.addEventListener("resize", syncNetCanvasResolution);
+syncNetCanvasResolution();
 syncResetZoomButton();
 redrawDisplayCanvas();
 loadModel();

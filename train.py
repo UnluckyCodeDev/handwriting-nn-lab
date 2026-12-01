@@ -1,6 +1,5 @@
 import json
 import math
-import os
 import random
 from pathlib import Path
 
@@ -9,8 +8,7 @@ from PIL import Image, ImageFilter
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
-from torchvision import datasets, transforms
-
+from torchvision import datasets
 
 def set_seed(seed: int = 42) -> None:
     random.seed(seed)
@@ -19,16 +17,11 @@ def set_seed(seed: int = 42) -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-
 def preprocess_like_canvas_16x16(pil_gray_28: Image.Image) -> np.ndarray:
     """
-    Mirrors app.js extractCenteredSquare16x16() on a white-background square:
-    - Finds ink where luminance < 0.86 (on white bg = 255, dark ink = low value)
-    - Adds padding, fits longest side into 12px inside a 16x16 grid
-    - Applies (1 - lum)^0.78 darkness, shifts center-of-mass toward (7.5, 7.5), normalizes by peak
+    Mirrors app.js extractCenteredSquare16x16() precisely.
     """
     grid_size = 16
-    # Upscale 28x28 to a 340x340 virtual square so padding/rounding behaves similarly to app.js
     sq = pil_gray_28.convert("L").resize((340, 340), Image.Resampling.BILINEAR)
     arr = np.asarray(sq, dtype=np.float32) / 255.0
 
@@ -83,86 +76,99 @@ def preprocess_like_canvas_16x16(pil_gray_28: Image.Image) -> np.ndarray:
 
     return centered.reshape(-1).astype(np.float32)
 
-
-def augment_pil_digit(img_white_bg: Image.Image, rng: random.Random) -> Image.Image:
-    """Applies realistic tilt, mild shear/shift, and stroke weight variations on white background."""
+def augment_pil_digit(img_white_bg: Image.Image, rng: random.Random, hard_digit: bool = False) -> Image.Image:
+    """
+    Aggressive augmentation to simulate mouse strokes, tilt, and variations.
+    """
     out = img_white_bg.copy()
 
-    # Tilt range: +-22 deg helps tilted '6', '7', '2', '3', '9' without flipping labels
-    angle = rng.uniform(-22.0, 22.0)
-    shift_x = rng.uniform(-2.2, 2.2)
-    shift_y = rng.uniform(-2.2, 2.2)
-    scale = rng.uniform(0.90, 1.12)
+    # Exaggerate tilt and shear to force model to learn shape, not just angle
+    max_tilt = 30.0 if hard_digit else 25.0
+    angle = rng.uniform(-max_tilt, max_tilt)
+    shift_x = rng.uniform(-4.0, 4.0)
+    shift_y = rng.uniform(-4.0, 4.0)
+    scale_x = rng.uniform(0.75, 1.25)
+    scale_y = rng.uniform(0.75, 1.25)
+    shear = rng.uniform(-0.25, 0.25) if hard_digit else rng.uniform(-0.15, 0.15)
 
     w, h = out.size
     cx, cy = w / 2.0, h / 2.0
     rad = math.radians(angle)
-    cos_a = math.cos(rad) / scale
-    sin_a = math.sin(rad) / scale
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
 
-    # Affine inverse mapping around center + translation
-    a = cos_a
-    b = sin_a
-    c = cx - a * cx - b * cy - shift_x
-    d = -sin_a
-    e = cos_a
-    f = cy - d * cx - e * cy - shift_y
+    # Combined rotation + shear + scale around center
+    m11 = (cos_a + shear * sin_a) / scale_x
+    m12 = (-sin_a + shear * cos_a) / scale_x
+    m21 = sin_a / scale_y
+    m22 = cos_a / scale_y
+
+    c = cx - m11 * cx - m12 * cy - shift_x
+    f = cy - m21 * cx - m22 * cy - shift_y
 
     out = out.transform(
         (w, h),
         Image.Transform.AFFINE,
-        (a, b, c, d, e, f),
+        (m11, m12, c, m21, m22, f),
         resample=Image.Resampling.BILINEAR,
         fillcolor=255,
     )
 
-    # Simulate thicker or slightly softer strokes (dark pixels = ink < 255)
-    mode = rng.choice(["none", "thicker", "thinner", "soft"])
-    if mode == "thicker":
-        # MinFilter on grayscale makes dark ink thicker
+    # Simulate different pen strokes (thick/thin/faded)
+    style = rng.choice(["bold", "medium", "thin", "soft_bold"])
+    if style == "bold":
         out = out.filter(ImageFilter.MinFilter(size=3))
-    elif mode == "thinner":
+    elif style == "soft_bold":
+        out = out.filter(ImageFilter.MinFilter(size=3))
+        out = out.filter(ImageFilter.GaussianBlur(radius=rng.uniform(0.2, 0.6)))
+    elif style == "thin":
         out = out.filter(ImageFilter.MaxFilter(size=3))
-    elif mode == "soft":
-        out = out.filter(ImageFilter.GaussianBlur(radius=rng.uniform(0.4, 0.9)))
+    else:
+        out = out.filter(ImageFilter.GaussianBlur(radius=rng.uniform(0.2, 0.7)))
 
     return out
 
-
-def build_dataset(augment_copies_per_sample: int = 4, seed: int = 42):
+def build_dataset(base_copies: int = 8, hard_extra_copies: int = 14, seed: int = 42):
     rng = random.Random(seed)
     data_dir = Path("./data")
+    print("Downloading/Loading MNIST...")
     train_ds = datasets.MNIST(root=data_dir, train=True, download=True)
     test_ds = datasets.MNIST(root=data_dir, train=False, download=True)
 
+    # 1, 3, 4, 5, 7, 8, 9 are the most commonly confused by basic MLPs
+    hard_labels = {1, 3, 4, 5, 7, 8, 9}
+
     X_train_list, y_train_list = [], []
+    
+    print("Generating heavily augmented training data...")
     for img_mnist, label in train_ds:
-        # MNIST has white digit on black bg; convert to black digit on white bg for parity with canvas
+        lbl = int(label)
         white_bg = Image.fromarray(255 - np.asarray(img_mnist, dtype=np.uint8), mode="L")
 
-        # Original preprocessed sample
         X_train_list.append(preprocess_like_canvas_16x16(white_bg))
-        y_train_list.append(int(label))
+        y_train_list.append(lbl)
 
-        # Augmented tilt / stroke samples
-        for _ in range(augment_copies_per_sample):
-            aug_img = augment_pil_digit(white_bg, rng)
+        is_hard = lbl in hard_labels
+        total_copies = base_copies + (hard_extra_copies if is_hard else 0)
+        
+        for _ in range(total_copies):
+            aug_img = augment_pil_digit(white_bg, rng, hard_digit=is_hard)
             X_train_list.append(preprocess_like_canvas_16x16(aug_img))
-            y_train_list.append(int(label))
+            y_train_list.append(lbl)
 
     X_test_list, y_test_list = [], []
+    X_tilt_list, y_tilt_list = [], []
+    
+    print("Generating test data...")
     for img_mnist, label in test_ds:
+        lbl = int(label)
         white_bg = Image.fromarray(255 - np.asarray(img_mnist, dtype=np.uint8), mode="L")
         X_test_list.append(preprocess_like_canvas_16x16(white_bg))
-        y_test_list.append(int(label))
+        y_test_list.append(lbl)
 
-    # Also evaluate on tilted test set to measure tilt robustness directly
-    X_tilt_list, y_tilt_list = [], []
-    for img_mnist, label in test_ds:
-        white_bg = Image.fromarray(255 - np.asarray(img_mnist, dtype=np.uint8), mode="L")
-        aug_img = augment_pil_digit(white_bg, rng)
+        aug_img = augment_pil_digit(white_bg, rng, hard_digit=(lbl in hard_labels))
         X_tilt_list.append(preprocess_like_canvas_16x16(aug_img))
-        y_tilt_list.append(int(label))
+        y_tilt_list.append(lbl)
 
     return (
         np.stack(X_train_list),
@@ -173,13 +179,11 @@ def build_dataset(augment_copies_per_sample: int = 4, seed: int = 42):
         np.array(y_tilt_list, dtype=np.int64),
     )
 
-
 class DigitMLP(nn.Module):
     """
-    Matches app.js forward pass:
-    x (256) -> Linear1 + ReLU (h1) -> Linear2 + ReLU (h2) -> Linear3 (10)
+    Upscaled MLP: 256 -> 512 -> 256 -> 10
     """
-    def __init__(self, h1_dim: int = 192, h2_dim: int = 96, dropout_p: float = 0.2):
+    def __init__(self, h1_dim: int = 512, h2_dim: int = 256, dropout_p: float = 0.25):
         super().__init__()
         self.fc1 = nn.Linear(256, h1_dim)
         self.drop1 = nn.Dropout(dropout_p)
@@ -195,37 +199,49 @@ class DigitMLP(nn.Module):
         a2 = self.drop2(a2)
         return self.fc3(a2)
 
-
-def evaluate_acc(model: nn.Module, X: np.ndarray, y: np.ndarray, device: torch.device) -> float:
+def get_preds(model: nn.Module, X: np.ndarray, device: torch.device) -> np.ndarray:
     model.eval()
     with torch.no_grad():
         logits = model(torch.from_numpy(X).to(device))
-        preds = logits.argmax(dim=1).cpu().numpy()
-    return float((preds == y).mean())
+        return logits.argmax(dim=1).cpu().numpy()
 
+def print_confusion_highlights(name: str, y_true: np.ndarray, y_pred: np.ndarray) -> None:
+    pairs = [(1, 7), (7, 1), (8, 3), (3, 8), (9, 4), (4, 9), (6, 5), (5, 6)]
+    summary = ", ".join(
+        f"{a}->{b}: {int(((y_true == a) & (y_pred == b)).sum())}" for a, b in pairs
+    )
+    print(f"[{name} confusions] {summary}")
 
 def main():
     set_seed(42)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
-    # Increase augment_copies_per_sample (e.g. 6 or 8) for even stronger tilt/thickness coverage
+    # Upscaled dimensions
+    h1_dim = 512
+    h2_dim = 256
+
     X_train, y_train, X_test, y_test, X_tilt, y_tilt = build_dataset(
-        augment_copies_per_sample=5, seed=42
+        base_copies=8, hard_extra_copies=14, seed=42
     )
     print(f"Train samples: {len(X_train)} | Clean test: {len(X_test)} | Tilted test: {len(X_tilt)}")
 
     train_loader = DataLoader(
         TensorDataset(torch.from_numpy(X_train), torch.from_numpy(y_train)),
-        batch_size=256,
+        batch_size=512, # Increased batch size for faster training with larger data
         shuffle=True,
     )
 
-    model = DigitMLP(h1_dim=192, h2_dim=96, dropout_p=0.2).to(device)
-    epochs = 25
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.03)
+    model = DigitMLP(h1_dim=h1_dim, h2_dim=h2_dim, dropout_p=0.25).to(device)
+    epochs = 40 # Increased epochs
+    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-4)
+    
+    # OneCycleLR is vastly superior for pushing accuracy on MNIST
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer, max_lr=2e-3, steps_per_epoch=len(train_loader), epochs=epochs
+    )
+    
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
 
     best_score = -1.0
     best_state = None
@@ -240,13 +256,16 @@ def main():
             loss = criterion(out, by)
             loss.backward()
             optimizer.step()
+            scheduler.step()
             running_loss += float(loss.item()) * len(bx)
 
-        scheduler.step()
         avg_loss = running_loss / len(X_train)
-        clean_acc = evaluate_acc(model, X_test, y_test, device)
-        tilt_acc = evaluate_acc(model, X_tilt, y_tilt, device)
-        combined = 0.5 * clean_acc + 0.5 * tilt_acc
+
+        clean_preds = get_preds(model, X_test, device)
+        tilt_preds = get_preds(model, X_tilt, device)
+        clean_acc = float((clean_preds == y_test).mean())
+        tilt_acc = float((tilt_preds == y_tilt).mean())
+        combined = 0.45 * clean_acc + 0.55 * tilt_acc
 
         if combined > best_score:
             best_score = combined
@@ -259,10 +278,12 @@ def main():
 
     assert best_state is not None
     model.load_state_dict(best_state)
-    model.eval()
+    final_clean_preds = get_preds(model, X_test, device)
+    final_tilt_preds = get_preds(model, X_tilt, device)
+    print_confusion_highlights("Clean test", y_test, final_clean_preds)
+    print_confusion_highlights("Tilted test", y_tilt, final_tilt_preds)
 
-    # Export weights matching app.js:
-    # z1[j] = b1[j] + sum_i x[i] * W1[i][j]  -> PyTorch fc1.weight is [h1, 256], so W1 = fc1.weight.T
+    # Export to JSON matching JS frontend
     W1 = model.fc1.weight.detach().cpu().numpy().T.tolist()
     b1 = model.fc1.bias.detach().cpu().numpy().tolist()
     W2 = model.fc2.weight.detach().cpu().numpy().T.tolist()
@@ -275,18 +296,14 @@ def main():
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "labels": labels,
-        "W1": W1,
-        "b1": b1,
-        "W2": W2,
-        "b2": b2,
-        "W3": W3,
-        "b3": b3,
+        "W1": W1, "b1": b1,
+        "W2": W2, "b2": b2,
+        "W3": W3, "b3": b3,
     }
     with out_path.open("w", encoding="utf-8") as f:
         json.dump(payload, f)
 
-    print(f"Saved upscaled weights to {out_path} ({out_path.stat().st_size / 1024:.1f} KB)")
-
+    print(f"Saved upscaled ({h1_dim}->{h2_dim}) weights to {out_path} ({out_path.stat().st_size / 1024:.1f} KB)")
 
 if __name__ == "__main__":
     main()
