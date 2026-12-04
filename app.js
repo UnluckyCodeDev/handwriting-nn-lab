@@ -753,7 +753,7 @@ function classifyWithDoodleGuard(inkSum, forwardResult) {
     };
   }
 
-  if (top1.prob < 0.6 || margin < 0.22) {
+    if (top1.prob < 0.48 || margin < 0.16) {
     return {
       isDoodle: true,
       reason: `Uncertain shape (${(top1.prob * 100).toFixed(1)}% top, ${(margin * 100).toFixed(1)}% margin over "${top2.label}").`,
@@ -855,13 +855,40 @@ function drawNetworkScene(run, waveProgress = 1) {
     }
   }
 
+  // const g2 = Math.max(0, Math.min(1, (waveProgress - 0.28) * 3.2));
+  // for (let j = 0; j < a1.length; j++) {
+  //   if (a1[j] <= 0.05) continue;
+  //   for (let k = 0; k < a2.length; k++) {
+  //     const wVal = W2[j][k];
+  //     const s = Math.abs(wVal) * (a1[j] / maxA1) * (a2[k] / maxA2);
+  //     if (s < 0.12) continue;
+  //     netCtx.strokeStyle =
+  //       wVal >= 0
+  //         ? `rgba(56, 189, 248, ${Math.min(0.55, s * 0.5) * g2})`
+  //         : `rgba(248, 81, 73, ${Math.min(0.42, s * 0.35) * g2})`;
+  //     netCtx.lineWidth = Math.min(3.2, s * 1.4 * strokeBoost);
+  //     netCtx.beginPath();
+  //     netCtx.moveTo(h1X, h1Ys[j]);
+  //     netCtx.lineTo(h2X, h2Ys[k]);
+  //     netCtx.stroke();
+  //   }
+  // }
+
+  // const g3 = Math.max(0, Math.min(1, (waveProgress - 0.56) * 3.2));
+  // for (let k = 0; k < a2.length; k++) {
+  //   if (a2[k] <= 0.05) continue;
+  //   for (let m = 0; m < probs.length; m++) {
+
+  const stepH1 = Math.max(1, Math.floor(a1.length / 256));
+  const stepH2 = Math.max(1, Math.floor(a2.length / 256));
+
   const g2 = Math.max(0, Math.min(1, (waveProgress - 0.28) * 3.2));
-  for (let j = 0; j < a1.length; j++) {
+  for (let j = 0; j < a1.length; j += stepH1) {
     if (a1[j] <= 0.05) continue;
-    for (let k = 0; k < a2.length; k++) {
+    for (let k = 0; k < a2.length; k += stepH2) {
       const wVal = W2[j][k];
       const s = Math.abs(wVal) * (a1[j] / maxA1) * (a2[k] / maxA2);
-      if (s < 0.12) continue;
+      if (s < 0.14) continue;
       netCtx.strokeStyle =
         wVal >= 0
           ? `rgba(56, 189, 248, ${Math.min(0.55, s * 0.5) * g2})`
@@ -875,9 +902,9 @@ function drawNetworkScene(run, waveProgress = 1) {
   }
 
   const g3 = Math.max(0, Math.min(1, (waveProgress - 0.56) * 3.2));
-  for (let k = 0; k < a2.length; k++) {
+  for (let k = 0; k < a2.length; k += stepH2) {
     if (a2[k] <= 0.05) continue;
-    for (let m = 0; m < probs.length; m++) {
+    for (let m = 0; m < probs.length; m++) { /////////////////////////////////////////////////////////////////////////////////
       const wVal = W3[k][m];
       const s = Math.abs(wVal) * (a2[k] / maxA2);
       if (s < 0.14) continue;
