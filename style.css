@@ -78,8 +78,9 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
-  padding: 13px 20px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--line-subtle);
 }
 
@@ -93,7 +94,8 @@ body {
 .sidebar-actions {
   display: flex;
   align-items: center;
-  gap: 7px;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .mini-btn {
@@ -101,11 +103,13 @@ body {
   color: var(--accent);
   border: 1px solid var(--line-strong);
   border-radius: 5px;
-  padding: 4px 10px;
-  font-size: 0.78rem;
+  padding: 4px 8px;
+  font-size: 0.75rem;
   font-weight: 600;
   cursor: pointer;
   font-family: var(--font-ui);
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .mini-btn:hover:not(:disabled) {
@@ -115,6 +119,16 @@ body {
 .mini-btn:disabled {
   opacity: 0.35;
   cursor: not-allowed;
+}
+
+.mini-btn.mode-textbook {
+  color: #a78bfa;
+  border-color: rgba(167, 139, 250, 0.45);
+}
+
+.mini-btn.mode-full {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.45);
 }
 
 .pinned-viz {

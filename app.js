@@ -20,6 +20,7 @@ const clearBtn = document.getElementById("clearBtn");
 const submitBtn = document.getElementById("submitBtn");
 const resetZoomBtn = document.getElementById("resetZoomBtn");
 const replayAnimBtn = document.getElementById("replayAnimBtn");
+const vizModeBtn = document.getElementById("vizModeBtn");
 const guessOutput = document.getElementById("guessOutput");
 const strokeMeta = document.getElementById("strokeMeta");
 const activeZoneNote = document.getElementById("activeZoneNote");
@@ -34,9 +35,20 @@ const ACTIVE_SIZE = Math.min(drawCanvas.width, drawCanvas.height); // 340
 const ACTIVE_X = (drawCanvas.width - ACTIVE_SIZE) / 2; // 110
 const ACTIVE_Y = (drawCanvas.height - ACTIVE_SIZE) / 2; // 0
 
+// Network visualizer modes
+const VIZ_MODE_STORAGE_KEY = "handwriting_nn_viz_mode";
+const VIZ_MODES = [
+  { id: "realtime", label: "View: Real-Time", className: "" },
+  { id: "textbook", label: "View: Textbook", className: "mode-textbook" },
+  { id: "full", label: "View: Full Mesh", className: "mode-full" },
+];
+
 // Network visualizer camera constraints (clamped so zoom never goes too deep or out)
 const MIN_ZOOM = 1.0;
 const MAX_ZOOM = 4.5;
+
+let currentVizMode = loadSavedVizMode();
+let fullMeshCache = null; // Offscreen static faint-wire cache so Full Mesh stays smooth
 
 const TOOL_PRESETS = {
   pen: {
@@ -87,6 +99,27 @@ let pinchStartMid = null;
 inkCtx.lineCap = "round";
 inkCtx.lineJoin = "round";
 
+function loadSavedVizMode() {
+  try {
+    const saved = localStorage.getItem(VIZ_MODE_STORAGE_KEY);
+    if (VIZ_MODES.some((m) => m.id === saved)) return saved;
+  } catch (_) {}
+  return "realtime";
+}
+
+function saveVizMode(modeId) {
+  try {
+    localStorage.setItem(VIZ_MODE_STORAGE_KEY, modeId);
+  } catch (_) {}
+}
+
+function syncVizModeButton() {
+  const cfg = VIZ_MODES.find((m) => m.id === currentVizMode) || VIZ_MODES[0];
+  vizModeBtn.textContent = cfg.label;
+  vizModeBtn.classList.remove("mode-textbook", "mode-full");
+  if (cfg.className) vizModeBtn.classList.add(cfg.className);
+}
+
 function syncNetCanvasResolution() {
   const rect = netCanvas.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -98,6 +131,7 @@ function syncNetCanvasResolution() {
   if (netCanvas.width !== targetW || netCanvas.height !== targetH) {
     netCanvas.width = targetW;
     netCanvas.height = targetH;
+    fullMeshCache = null;
     clampNetPan();
     drawNetworkScene(lastRun, currentWaveProgress);
   }
@@ -345,6 +379,23 @@ toolSelect.addEventListener("change", () => {
 });
 
 resetZoomBtn.addEventListener("click", resetNetView);
+
+vizModeBtn.addEventListener("click", () => {
+  const idx = VIZ_MODES.findIndex((m) => m.id === currentVizMode);
+  const next = VIZ_MODES[(idx + 1) % VIZ_MODES.length];
+  currentVizMode = next.id;
+  saveVizMode(currentVizMode);
+  syncVizModeButton();
+
+  if (lastRun) {
+    playThinkingAnimation(lastRun, () => {
+      const modeName = next.label.replace("View: ", "");
+      thinkingStatus.textContent = `Done (${modeName}) — ${lastRun.a1.filter((v) => v > 0).length}/${lastRun.a1.length} H1 & ${lastRun.a2.filter((v) => v > 0).length}/${lastRun.a2.length} H2 active.`;
+    });
+  } else {
+    drawNetworkScene(null, 1);
+  }
+});
 
 // ---------- NETWORK VISUALIZER ZOOM & PAN (MOUSE WHEEL + LEFT DRAG + TOUCH PINCH/PAN) ----------
 netCanvas.addEventListener(
@@ -787,6 +838,76 @@ function evenlySpacedY(count, topPad, bottomPad, height) {
   return Array.from({ length: count }, (_, idx) => topPad + (idx / (count - 1)) * usable);
 }
 
+function bucketActivations(arr, buckets) {
+  if (arr.length <= buckets) return arr.slice();
+  const out = new Array(buckets).fill(0);
+  const chunkSize = arr.length / buckets;
+  for (let b = 0; b < buckets; b++) {
+    const start = Math.floor(b * chunkSize);
+    const end = Math.max(start + 1, Math.floor((b + 1) * chunkSize));
+    let sum = 0;
+    for (let i = start; i < end; i++) sum += arr[i];
+    out[b] = sum / (end - start);
+  }
+  return out;
+}
+
+function getFullMeshBackgroundCache(cssW, cssH, dpr, h1Len, h2Len, outLen, layout) {
+  const key = `${cssW}x${cssH}@${dpr}:${h1Len}-${h2Len}-${outLen}`;
+  if (fullMeshCache && fullMeshCache.key === key) return fullMeshCache.canvas;
+
+  const off = document.createElement("canvas");
+  off.width = Math.round(cssW * dpr);
+  off.height = Math.round(cssH * dpr);
+  const octx = off.getContext("2d");
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const { inputCenterX, h1X, h2X, outX, gridBox, h1Ys, h2Ys, outYs } = layout;
+
+  // Faint unactivated baseline mesh across all layers
+  octx.lineWidth = 0.45;
+  octx.strokeStyle = "rgba(148, 163, 184, 0.045)";
+
+  // Input (sampled 64 points) -> all H1
+  for (let i = 0; i < 256; i += 4) {
+    const row = Math.floor(i / GRID_SIZE);
+    const col = i % GRID_SIZE;
+    const ix = inputCenterX - gridBox / 2 + ((col + 0.5) / GRID_SIZE) * gridBox;
+    const iy = cssH / 2 - gridBox / 2 + ((row + 0.5) / GRID_SIZE) * gridBox;
+    for (let j = 0; j < h1Len; j += 2) {
+      octx.beginPath();
+      octx.moveTo(ix, iy);
+      octx.lineTo(h1X, h1Ys[j]);
+      octx.stroke();
+    }
+  }
+
+  // H1 -> H2 faint unactivated connections
+  octx.strokeStyle = "rgba(148, 163, 184, 0.022)";
+  for (let j = 0; j < h1Len; j += 2) {
+    for (let k = 0; k < h2Len; k += 2) {
+      octx.beginPath();
+      octx.moveTo(h1X, h1Ys[j]);
+      octx.lineTo(h2X, h2Ys[k]);
+      octx.stroke();
+    }
+  }
+
+  // H2 -> Out faint unactivated connections
+  octx.strokeStyle = "rgba(148, 163, 184, 0.055)";
+  for (let k = 0; k < h2Len; k++) {
+    for (let m = 0; m < outLen; m++) {
+      octx.beginPath();
+      octx.moveTo(h2X, h2Ys[k]);
+      octx.lineTo(outX, outYs[m]);
+      octx.stroke();
+    }
+  }
+
+  fullMeshCache = { key, canvas: off };
+  return off;
+}
+
 function drawNetworkScene(run, waveProgress = 1) {
   currentWaveProgress = waveProgress;
   const rect = netCanvas.getBoundingClientRect();
@@ -806,7 +927,6 @@ function drawNetworkScene(run, waveProgress = 1) {
   const { x, a1, a2, probs } = run;
   const { W1, W2, W3, labels } = modelData;
 
-  // Fixed-aspect / isotropic sizes in CSS pixels so 16x16, dots, and text never stretch
   const gridBox = Math.min(44, Math.max(30, cssH * 0.18));
   const labelColWidth = 54;
   const leftPad = Math.max(28, gridBox / 2 + 10);
@@ -823,101 +943,229 @@ function drawNetworkScene(run, waveProgress = 1) {
   netCtx.translate(netPanX, netPanY);
   netCtx.scale(netZoom, netZoom);
 
-  const h1Ys = evenlySpacedY(a1.length, 18, 10, cssH);
-  const h2Ys = evenlySpacedY(a2.length, 22, 14, cssH);
-  const outYs = evenlySpacedY(probs.length, 24, 16, cssH);
-
   const maxA1 = Math.max(...a1, 0.001);
   const maxA2 = Math.max(...a2, 0.001);
+  const outYs = evenlySpacedY(probs.length, 24, 16, cssH);
 
-  // Pathways lengthen naturally as h1X, h2X, and outX spread across cssW
   const g1 = Math.max(0, Math.min(1, waveProgress * 3));
-  for (let i = 0; i < x.length; i += 4) {
-    if (x[i] < 0.35) continue;
-    const row = Math.floor(i / GRID_SIZE);
-    const col = i % GRID_SIZE;
-    const ix = inputCenterX - gridBox / 2 + ((col + 0.5) / GRID_SIZE) * gridBox;
-    const iy = cssH / 2 - gridBox / 2 + ((row + 0.5) / GRID_SIZE) * gridBox;
-
-    for (let j = 0; j < a1.length; j += 2) {
-      const wVal = W1[i][j];
-      const s = Math.abs(wVal) * x[i] * (a1[j] / maxA1);
-      if (s < 0.16) continue;
-      netCtx.strokeStyle =
-        wVal >= 0
-          ? `rgba(56, 189, 248, ${Math.min(0.45, s * 0.38) * g1})`
-          : `rgba(248, 81, 73, ${Math.min(0.32, s * 0.25) * g1})`;
-      netCtx.lineWidth = Math.min(2.6, s * 1.1 * strokeBoost);
-      netCtx.beginPath();
-      netCtx.moveTo(ix, iy);
-      netCtx.lineTo(h1X, h1Ys[j]);
-      netCtx.stroke();
-    }
-  }
-
-  // const g2 = Math.max(0, Math.min(1, (waveProgress - 0.28) * 3.2));
-  // for (let j = 0; j < a1.length; j++) {
-  //   if (a1[j] <= 0.05) continue;
-  //   for (let k = 0; k < a2.length; k++) {
-  //     const wVal = W2[j][k];
-  //     const s = Math.abs(wVal) * (a1[j] / maxA1) * (a2[k] / maxA2);
-  //     if (s < 0.12) continue;
-  //     netCtx.strokeStyle =
-  //       wVal >= 0
-  //         ? `rgba(56, 189, 248, ${Math.min(0.55, s * 0.5) * g2})`
-  //         : `rgba(248, 81, 73, ${Math.min(0.42, s * 0.35) * g2})`;
-  //     netCtx.lineWidth = Math.min(3.2, s * 1.4 * strokeBoost);
-  //     netCtx.beginPath();
-  //     netCtx.moveTo(h1X, h1Ys[j]);
-  //     netCtx.lineTo(h2X, h2Ys[k]);
-  //     netCtx.stroke();
-  //   }
-  // }
-
-  // const g3 = Math.max(0, Math.min(1, (waveProgress - 0.56) * 3.2));
-  // for (let k = 0; k < a2.length; k++) {
-  //   if (a2[k] <= 0.05) continue;
-  //   for (let m = 0; m < probs.length; m++) {
-
-  const stepH1 = Math.max(1, Math.floor(a1.length / 256));
-  const stepH2 = Math.max(1, Math.floor(a2.length / 256));
-
   const g2 = Math.max(0, Math.min(1, (waveProgress - 0.28) * 3.2));
-  for (let j = 0; j < a1.length; j += stepH1) {
-    if (a1[j] <= 0.05) continue;
-    for (let k = 0; k < a2.length; k += stepH2) {
-      const wVal = W2[j][k];
-      const s = Math.abs(wVal) * (a1[j] / maxA1) * (a2[k] / maxA2);
-      if (s < 0.14) continue;
-      netCtx.strokeStyle =
-        wVal >= 0
-          ? `rgba(56, 189, 248, ${Math.min(0.55, s * 0.5) * g2})`
-          : `rgba(248, 81, 73, ${Math.min(0.42, s * 0.35) * g2})`;
-      netCtx.lineWidth = Math.min(3.2, s * 1.4 * strokeBoost);
-      netCtx.beginPath();
-      netCtx.moveTo(h1X, h1Ys[j]);
-      netCtx.lineTo(h2X, h2Ys[k]);
-      netCtx.stroke();
-    }
-  }
-
   const g3 = Math.max(0, Math.min(1, (waveProgress - 0.56) * 3.2));
-  for (let k = 0; k < a2.length; k += stepH2) {
-    if (a2[k] <= 0.05) continue;
-    for (let m = 0; m < probs.length; m++) { /////////////////////////////////////////////////////////////////////////////////
-      const wVal = W3[k][m];
-      const s = Math.abs(wVal) * (a2[k] / maxA2);
-      if (s < 0.14) continue;
-      netCtx.strokeStyle =
-        wVal >= 0
-          ? `rgba(63, 185, 80, ${Math.min(0.7, s * 0.62) * g3})`
-          : `rgba(248, 81, 73, ${Math.min(0.45, s * 0.38) * g3})`;
-      netCtx.lineWidth = Math.min(3.8, s * 1.8 * strokeBoost);
-      netCtx.beginPath();
-      netCtx.moveTo(h2X, h2Ys[k]);
-      netCtx.lineTo(outX, outYs[m]);
-      netCtx.stroke();
+
+  let h1Label = `H1(${a1.length})`;
+  let h2Label = `H2(${a2.length})`;
+
+  if (currentVizMode === "textbook") {
+    // Distilled clean schematic (18 -> 10 -> 10) with full symmetric mesh
+    const tbH1 = bucketActivations(a1, 18);
+    const tbH2 = bucketActivations(a2, 10);
+    const tbMax1 = Math.max(...tbH1, 0.001);
+    const tbMax2 = Math.max(...tbH2, 0.001);
+    const tbH1Ys = evenlySpacedY(tbH1.length, 22, 14, cssH);
+    const tbH2Ys = evenlySpacedY(tbH2.length, 26, 18, cssH);
+    h1Label = "H1(18)";
+    h2Label = "H2(10)";
+
+    // Sampled input anchor points -> all 18 textbook H1 nodes
+    for (let i = 0; i < x.length; i += 8) {
+      const row = Math.floor(i / GRID_SIZE);
+      const col = i % GRID_SIZE;
+      const ix = inputCenterX - gridBox / 2 + ((col + 0.5) / GRID_SIZE) * gridBox;
+      const iy = cssH / 2 - gridBox / 2 + ((row + 0.5) / GRID_SIZE) * gridBox;
+      const lit = x[i] > 0.25;
+
+      for (let j = 0; j < tbH1.length; j++) {
+        const act1 = tbH1[j] / tbMax1;
+        const activeSignal = lit && act1 > 0.15;
+        netCtx.strokeStyle = activeSignal
+          ? `rgba(56, 189, 248, ${(0.18 + act1 * 0.45) * g1})`
+          : "rgba(148, 163, 184, 0.09)";
+        netCtx.lineWidth = (activeSignal ? 0.9 + act1 * 0.8 : 0.55) * strokeBoost;
+        netCtx.beginPath();
+        netCtx.moveTo(ix, iy);
+        netCtx.lineTo(h1X, tbH1Ys[j]);
+        netCtx.stroke();
+      }
     }
+
+    // All 18 H1 -> all 10 H2
+    for (let j = 0; j < tbH1.length; j++) {
+      const n1 = tbH1[j] / tbMax1;
+      for (let k = 0; k < tbH2.length; k++) {
+        const n2 = tbH2[k] / tbMax2;
+        const strength = n1 * n2;
+        netCtx.strokeStyle =
+          strength > 0.08
+            ? `rgba(56, 189, 248, ${Math.min(0.65, 0.14 + strength * 0.65) * g2})`
+            : "rgba(148, 163, 184, 0.11)";
+        netCtx.lineWidth = (0.6 + strength * 1.4) * strokeBoost;
+        netCtx.beginPath();
+        netCtx.moveTo(h1X, tbH1Ys[j]);
+        netCtx.lineTo(h2X, tbH2Ys[k]);
+        netCtx.stroke();
+      }
+    }
+
+    // All 10 H2 -> all 10 Output
+    for (let k = 0; k < tbH2.length; k++) {
+      const n2 = tbH2[k] / tbMax2;
+      for (let m = 0; m < probs.length; m++) {
+        const p = probs[m];
+        const strength = n2 * p;
+        netCtx.strokeStyle =
+          strength > 0.08
+            ? `rgba(63, 185, 80, ${Math.min(0.8, 0.18 + strength * 0.75) * g3})`
+            : "rgba(148, 163, 184, 0.11)";
+        netCtx.lineWidth = (0.65 + strength * 1.9) * strokeBoost;
+        netCtx.beginPath();
+        netCtx.moveTo(h2X, tbH2Ys[k]);
+        netCtx.lineTo(outX, outYs[m]);
+        netCtx.stroke();
+      }
+    }
+
+    // Textbook circular ringed nodes
+    tbH1Ys.forEach((ny, j) => {
+      const norm = tbH1[j] / tbMax1;
+      const r = Math.max(2.2, 3.6 * radiusScale);
+      netCtx.beginPath();
+      netCtx.arc(h1X, ny, r, 0, Math.PI * 2);
+      netCtx.fillStyle = norm > 0.1 ? `rgba(56, 189, 248, ${0.25 + norm * 0.75})` : "#0d1117";
+      netCtx.fill();
+      netCtx.lineWidth = 1.1;
+      netCtx.strokeStyle = norm > 0.1 ? "#7dd3fc" : "rgba(148, 163, 184, 0.55)";
+      netCtx.stroke();
+    });
+
+    tbH2Ys.forEach((ny, k) => {
+      const norm = tbH2[k] / tbMax2;
+      const r = Math.max(2.6, 4.4 * radiusScale);
+      netCtx.beginPath();
+      netCtx.arc(h2X, ny, r, 0, Math.PI * 2);
+      netCtx.fillStyle = norm > 0.1 ? `rgba(56, 189, 248, ${0.25 + norm * 0.75})` : "#0d1117";
+      netCtx.fill();
+      netCtx.lineWidth = 1.15;
+      netCtx.strokeStyle = norm > 0.1 ? "#7dd3fc" : "rgba(148, 163, 184, 0.55)";
+      netCtx.stroke();
+    });
+  } else {
+    // "realtime" OR "full" mode on the true 1024 -> 512 layers
+    const h1Ys = evenlySpacedY(a1.length, 18, 10, cssH);
+    const h2Ys = evenlySpacedY(a2.length, 22, 14, cssH);
+    const isFull = currentVizMode === "full";
+
+    if (isFull) {
+      const bgMesh = getFullMeshBackgroundCache(cssW, cssH, dpr, a1.length, a2.length, probs.length, {
+        inputCenterX,
+        h1X,
+        h2X,
+        outX,
+        gridBox,
+        h1Ys,
+        h2Ys,
+        outYs,
+      });
+      netCtx.drawImage(bgMesh, 0, 0, cssW, cssH);
+    }
+
+    // Active Input -> H1 pathways
+    const inStep = isFull ? 2 : 4;
+    const h1Step = isFull ? 1 : 2;
+    const thresh1 = isFull ? 0.05 : 0.16;
+
+    for (let i = 0; i < x.length; i += inStep) {
+      if (x[i] < (isFull ? 0.12 : 0.35)) continue;
+      const row = Math.floor(i / GRID_SIZE);
+      const col = i % GRID_SIZE;
+      const ix = inputCenterX - gridBox / 2 + ((col + 0.5) / GRID_SIZE) * gridBox;
+      const iy = cssH / 2 - gridBox / 2 + ((row + 0.5) / GRID_SIZE) * gridBox;
+
+      for (let j = 0; j < a1.length; j += h1Step) {
+        const wVal = W1[i][j];
+        const s = Math.abs(wVal) * x[i] * (a1[j] / maxA1);
+        if (s < thresh1) continue;
+        netCtx.strokeStyle =
+          wVal >= 0
+            ? `rgba(56, 189, 248, ${Math.min(0.45, s * 0.38) * g1})`
+            : `rgba(248, 81, 73, ${Math.min(0.32, s * 0.25) * g1})`;
+        netCtx.lineWidth = Math.min(2.6, s * 1.1 * strokeBoost);
+        netCtx.beginPath();
+        netCtx.moveTo(ix, iy);
+        netCtx.lineTo(h1X, h1Ys[j]);
+        netCtx.stroke();
+      }
+    }
+
+    // Active H1 -> H2 pathways
+    const stepH1 = isFull ? 1 : Math.max(1, Math.floor(a1.length / 256));
+    const stepH2 = isFull ? 1 : Math.max(1, Math.floor(a2.length / 256));
+    const thresh2 = isFull ? 0.055 : 0.14;
+
+    for (let j = 0; j < a1.length; j += stepH1) {
+      if (a1[j] <= (isFull ? 0.01 : 0.05)) continue;
+      for (let k = 0; k < a2.length; k += stepH2) {
+        const wVal = W2[j][k];
+        const s = Math.abs(wVal) * (a1[j] / maxA1) * (a2[k] / maxA2);
+        if (s < thresh2) continue;
+        netCtx.strokeStyle =
+          wVal >= 0
+            ? `rgba(56, 189, 248, ${Math.min(0.55, s * 0.5) * g2})`
+            : `rgba(248, 81, 73, ${Math.min(0.42, s * 0.35) * g2})`;
+        netCtx.lineWidth = Math.min(3.2, s * 1.4 * strokeBoost);
+        netCtx.beginPath();
+        netCtx.moveTo(h1X, h1Ys[j]);
+        netCtx.lineTo(h2X, h2Ys[k]);
+        netCtx.stroke();
+      }
+    }
+
+    // Active H2 -> Out pathways
+    const thresh3 = isFull ? 0.05 : 0.14;
+    for (let k = 0; k < a2.length; k += stepH2) {
+      if (a2[k] <= (isFull ? 0.01 : 0.05)) continue;
+      for (let m = 0; m < probs.length; m++) {
+        const wVal = W3[k][m];
+        const s = Math.abs(wVal) * (a2[k] / maxA2);
+        if (s < thresh3) continue;
+        netCtx.strokeStyle =
+          wVal >= 0
+            ? `rgba(63, 185, 80, ${Math.min(0.7, s * 0.62) * g3})`
+            : `rgba(248, 81, 73, ${Math.min(0.45, s * 0.38) * g3})`;
+        netCtx.lineWidth = Math.min(3.8, s * 1.8 * strokeBoost);
+        netCtx.beginPath();
+        netCtx.moveTo(h2X, h2Ys[k]);
+        netCtx.lineTo(outX, outYs[m]);
+        netCtx.stroke();
+      }
+    }
+
+    // H1 & H2 neuron dots (unactivated dots are even more visible in Full Mesh)
+    h1Ys.forEach((ny, j) => {
+      const active = a1[j] > 0;
+      const norm = active ? Math.min(1, a1[j] / maxA1) : 0;
+      const baseR = active ? 1.7 + norm * 0.5 : isFull ? 1.45 : 1.25;
+      netCtx.beginPath();
+      netCtx.arc(h1X, ny, Math.max(0.75, baseR * radiusScale), 0, Math.PI * 2);
+      netCtx.fillStyle = active
+        ? `rgba(56, 189, 248, ${0.35 + norm * 0.65})`
+        : isFull
+        ? "rgba(148, 163, 184, 0.48)"
+        : "rgba(139, 148, 158, 0.3)";
+      netCtx.fill();
+    });
+
+    h2Ys.forEach((ny, k) => {
+      const active = a2[k] > 0;
+      const norm = active ? Math.min(1, a2[k] / maxA2) : 0;
+      const baseR = active ? 2.2 + norm * 0.85 : isFull ? 1.9 : 1.7;
+      netCtx.beginPath();
+      netCtx.arc(h2X, ny, Math.max(0.95, baseR * radiusScale), 0, Math.PI * 2);
+      netCtx.fillStyle = active
+        ? `rgba(56, 189, 248, ${0.4 + norm * 0.6})`
+        : isFull
+        ? "rgba(148, 163, 184, 0.52)"
+        : "rgba(139, 148, 158, 0.35)";
+      netCtx.fill();
+    });
   }
 
   // Headers & labels
@@ -925,11 +1173,11 @@ function drawNetworkScene(run, waveProgress = 1) {
   netCtx.font = "10px ui-monospace, monospace";
   netCtx.textAlign = "center";
   netCtx.fillText("16×16", inputCenterX, 11);
-  netCtx.fillText(`H1(${a1.length})`, h1X, 11);
-  netCtx.fillText(`H2(${a2.length})`, h2X, 11);
+  netCtx.fillText(h1Label, h1X, 11);
+  netCtx.fillText(h2Label, h2X, 11);
   netCtx.fillText("Out", outX + 18, 11);
 
-  // Strict 1:1 square cells
+  // Strict 1:1 square 16x16 input cells
   const cell = gridBox / GRID_SIZE;
   const topY = (cssH - gridBox) / 2;
   const leftX = inputCenterX - gridBox / 2;
@@ -946,31 +1194,7 @@ function drawNetworkScene(run, waveProgress = 1) {
     }
   }
 
-  // Neuron dots (true circles)
-  h1Ys.forEach((ny, j) => {
-    const active = a1[j] > 0;
-    const norm = active ? Math.min(1, a1[j] / maxA1) : 0;
-    const baseR = active ? 1.7 + norm * 0.5 : 1.25;
-    netCtx.beginPath();
-    netCtx.arc(h1X, ny, Math.max(0.75, baseR * radiusScale), 0, Math.PI * 2);
-    netCtx.fillStyle = active
-      ? `rgba(56, 189, 248, ${0.35 + norm * 0.65})`
-      : "rgba(139, 148, 158, 0.3)";
-    netCtx.fill();
-  });
-
-  h2Ys.forEach((ny, k) => {
-    const active = a2[k] > 0;
-    const norm = active ? Math.min(1, a2[k] / maxA2) : 0;
-    const baseR = active ? 2.2 + norm * 0.85 : 1.7;
-    netCtx.beginPath();
-    netCtx.arc(h2X, ny, Math.max(0.95, baseR * radiusScale), 0, Math.PI * 2);
-    netCtx.fillStyle = active
-      ? `rgba(56, 189, 248, ${0.4 + norm * 0.6})`
-      : "rgba(139, 148, 158, 0.35)";
-    netCtx.fill();
-  });
-
+  // Output layer dots & percentages
   netCtx.textAlign = "left";
   outYs.forEach((ny, m) => {
     const p = probs[m];
@@ -1151,5 +1375,6 @@ submitBtn.addEventListener("click", () => {
 window.addEventListener("resize", syncNetCanvasResolution);
 syncNetCanvasResolution();
 syncResetZoomButton();
+syncVizModeButton();
 redrawDisplayCanvas();
 loadModel();
