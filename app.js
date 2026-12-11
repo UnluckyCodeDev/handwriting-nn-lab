@@ -25,6 +25,7 @@ const resetZoomBtn = document.getElementById("resetZoomBtn");
 const replayAnimBtn = document.getElementById("replayAnimBtn");
 const modeDigitBtn = document.getElementById("modeDigitBtn");
 const modeAlnumBtn = document.getElementById("modeAlnumBtn");
+const modeFull62Btn = document.getElementById("modeFull62Btn");
 const archTag = document.getElementById("archTag");
 const topbarDesc = document.getElementById("topbarDesc");
 const topbarRules = document.getElementById("topbarRules");
@@ -66,6 +67,7 @@ let recognitionMode = "digit"; // "digit" | "alnum"
 const modelCache = {
   digit: null,
   alnum: null,
+  full62: null,
 };
 
 let currentTool = toolSelect.value || "pen";
@@ -151,6 +153,110 @@ let pinchStartMid = null;
 
 inkCtx.lineCap = "round";
 inkCtx.lineJoin = "round";
+
+// Lightweight common English letter-pair context prior (case-insensitive mapping to 62-class labels)
+const COMMON_NEXT_LETTERS = {
+  A: "NTDLRSCI",
+  B: "EALORUYI",
+  C: "AOHLETRI",
+  D: "EAIORUYS",
+  E: "NRSDTLAM",
+  F: "ORLAEIU",
+  G: "HEAORUIL",
+  H: "EAIOURYT",
+  I: "NSTLCOER",
+  J: "OUAEI",
+  K: "EILNAS",
+  L: "EAIOUYLD",
+  M: "AEIOUPBY",
+  N: "DGTEASOI",
+  O: "NRUFTLMW",
+  P: "ROLAEIUH",
+  Q: "U",
+  R: "EOAITSUY",
+  S: "TEHIOAUL",
+  T: "HREIOAUL",
+  U: "NRTSLCPE",
+  V: "EAIOLU",
+  W: "AHIEORLN",
+  X: "PTCEAI",
+  Y: "SOETANL",
+  Z: "EAIOLU",
+};
+
+function getContextBonus(prevChar, candChar, nextChar) {
+  let bonus = 0;
+  const candUpper = String(candChar || "").toUpperCase();
+
+  if (prevChar) {
+    const prevUpper = String(prevChar).toUpperCase();
+    const expectedNext = COMMON_NEXT_LETTERS[prevUpper] || "";
+    const rank = expectedNext.indexOf(candUpper);
+    if (rank !== -1) {
+      bonus += 0.22 * (1 - rank / (expectedNext.length + 1));
+    }
+  }
+
+  if (nextChar) {
+    const nextUpper = String(nextChar).toUpperCase();
+    const expectedAfterCand = COMMON_NEXT_LETTERS[candUpper] || "";
+    if (expectedAfterCand.includes(nextUpper)) {
+      bonus += 0.14;
+    }
+  }
+
+  return bonus;
+}
+
+function applySequenceContextRescoring(segments, labels) {
+  // Collect indices of real character segments within each word run
+  const charIndices = segments
+    .map((seg, idx) => (!seg.isSpace && seg.run ? idx : -1))
+    .filter((idx) => idx !== -1);
+
+  if (charIndices.length <= 1) return;
+
+  charIndices.forEach((segIdx, posInSeq) => {
+    const seg = segments[segIdx];
+    const prevSeg = posInSeq > 0 ? segments[charIndices[posInSeq - 1]] : null;
+    const nextSeg = posInSeq < charIndices.length - 1 ? segments[charIndices[posInSeq + 1]] : null;
+
+    // Only apply neighbor context if separated by a space token or adjacent within a word
+    const prevIdx = charIndices[posInSeq - 1];
+    const nextIdx = charIndices[posInSeq + 1];
+    const prevChar =
+      prevSeg && prevIdx === segIdx - 1 ? prevSeg.run.ranked[0].label : null;
+    const nextChar =
+      nextSeg && nextIdx === segIdx + 1 ? nextSeg.run.ranked[0].label : null;
+
+    const rawProbs = seg.run.probs;
+    const alpha = 0.85; // visual log-prob weight
+    const beta = 0.45;  // sequence context weight
+
+    const rescoredLogits = rawProbs.map((p, idx) => {
+      const lbl = labels[idx];
+      const visLogP = Math.log(Math.max(p, 1e-7));
+      const ctxBonus = getContextBonus(prevChar, lbl, nextChar);
+      return alpha * visLogP + beta * ctxBonus;
+    });
+
+    const ctxProbs = softmax(rescoredLogits);
+    const ranked = ctxProbs
+      .map((prob, idx) => ({
+        label: labels[idx],
+        prob,
+        visProb: rawProbs[idx],
+        logit: rescoredLogits[idx],
+        idx,
+      }))
+      .sort((a, b) => b.prob - a.prob);
+
+    seg.run.visualRanked = seg.run.ranked;
+    seg.run.probs = ctxProbs;
+    seg.run.ranked = ranked;
+    seg.run.usedContext = Boolean(prevChar || nextChar);
+  });
+}
 
 function getActiveModel() {
   return modelCache[recognitionMode];
@@ -301,7 +407,15 @@ function redrawDisplayCanvas() {
 
 async function ensureModelLoaded(mode) {
   if (modelCache[mode]) return modelCache[mode];
-  const url = mode === "digit" ? "./model/weights.json" : "./model/alnum_weights.json";
+
+  const modelUrls = {
+    digit: "./model/weights.json",
+    alnum: "./model/alnum_weights.json",
+    full62: "./model/full62_weights.json",
+  };
+  const url = modelUrls[mode];
+  if (!url) throw new Error(`Unknown recognition mode: ${mode}`);
+
   const res = await fetch(url, { cache: "no-store" });
   if (!res.ok) throw new Error(`HTTP ${res.status} loading ${url}`);
   const data = await res.json();
@@ -324,7 +438,11 @@ async function switchRecognitionMode(newMode) {
 
   modeDigitBtn.classList.toggle("active", newMode === "digit");
   modeAlnumBtn.classList.toggle("active", newMode === "alnum");
-
+  if (modeFull62Btn) {
+    modeFull62Btn.classList.toggle("active", newMode === "full62");
+    modeFull62Btn.addEventListener("click", () => switchRecognitionMode("full62"));
+  }
+  
   if (newMode === "digit") {
     topbarDesc.innerHTML =
       'Draw a single digit (<strong>0–9</strong>) inside the highlighted <strong>center square</strong> of the canvas, then click <strong>Submit</strong>. Non-digits or messy strokes are flagged as a <strong>doodle or scribble</strong>.';
@@ -332,11 +450,17 @@ async function switchRecognitionMode(newMode) {
       "<strong>Rules &amp; Limits:</strong> Use bold strokes so details survive 16×16 scaling · Outer left/right margins are outside the active square and ignored.";
     activeZoneNote.textContent = `Active zone: center ${ACTIVE_SIZE}×${ACTIVE_SIZE} square`;
     sequenceStripWrap.classList.add("hidden");
-  } else {
+  } else if (newMode === "alnum") {
     topbarDesc.innerHTML =
       'Write one or more characters (<strong>0–9, A–Z</strong>) left-to-right anywhere inside the canvas, then click <strong>Submit</strong>. Leave small gaps between characters and larger gaps between words.';
     topbarRules.innerHTML =
       "<strong>Phase 2A (36 Classes):</strong> Digits 0–9 + Uppercase A–Z · Click any detected character card below to inspect its pathways and math.";
+    activeZoneNote.textContent = `Active zone: full ${drawCanvas.width}×${drawCanvas.height} canvas`;
+  } else {
+    topbarDesc.innerHTML =
+      'Write characters or words (<strong>0–9, A–Z, a–z</strong>) left-to-right across the canvas, then click <strong>Submit</strong>. Neighboring letters are scored with sequence context to resolve close lookalikes.';
+    topbarRules.innerHTML =
+      "<strong>Phase 2B (62 Classes + Context):</strong> Digits 0–9, Uppercase A–Z, Lowercase a–z · Visual MLP probabilities combined with neighbor context priors.";
     activeZoneNote.textContent = `Active zone: full ${drawCanvas.width}×${drawCanvas.height} canvas`;
   }
 
@@ -347,7 +471,9 @@ async function switchRecognitionMode(newMode) {
   guessOutput.innerHTML =
     newMode === "digit"
       ? "Loading digit weights…"
-      : "Loading 36-class (0–9, A–Z) weights…";
+      : newMode === "alnum"
+      ? "Loading 36-class (0–9, A–Z) weights…"
+      : "Loading 62-class (0–9, A–Z, a–z) weights…";
 
   try {
     await ensureModelLoaded(newMode);
@@ -355,11 +481,15 @@ async function switchRecognitionMode(newMode) {
     guessOutput.innerHTML =
       newMode === "digit"
         ? 'Model ready — draw a digit (<strong>0–9</strong>) in the center square and click <strong>Submit</strong>.'
-        : '36-class model ready — write characters (<strong>0–9, A–Z</strong>) left-to-right and click <strong>Submit</strong>.';
+        : newMode === "alnum"
+        ? '36-class model ready — write characters (<strong>0–9, A–Z</strong>) left-to-right and click <strong>Submit</strong>.'
+        : '62-class + context model ready — write characters or words (<strong>0–9, A–Z, a–z</strong>) and click <strong>Submit</strong>.';
   } catch (err) {
     console.error(err);
     guessOutput.innerHTML =
-      newMode === "alnum"
+      newMode === "full62"
+        ? '<strong>62-class model not found:</strong> Run <code>python train_full62.py</code> (or <code>--fast</code>) to generate <code>model/full62_weights.json</code>.'
+        : newMode === "alnum"
         ? '<strong>36-class model not found:</strong> Run <code>python train_alnum.py</code> first to generate <code>model/alnum_weights.json</code>.'
         : '<strong>Model not loaded:</strong> Make sure <code>model/weights.json</code> exists.';
   }
@@ -1641,7 +1771,9 @@ submitBtn.addEventListener("click", () => {
   const model = getActiveModel();
   if (!model) {
     guessOutput.innerHTML =
-      recognitionMode === "alnum"
+      recognitionMode === "full62"
+        ? "62-class model not loaded yet—run <code>python train_full62.py</code> (or <code>--fast</code>) first."
+        : recognitionMode === "alnum"
         ? "36-class model not loaded yet—run <code>python train_alnum.py</code> first."
         : "Model weights are still loading—please wait a moment.";
     return;
@@ -1695,23 +1827,17 @@ submitBtn.addEventListener("click", () => {
     return;
   }
 
-  // ---------- MULTI-CHARACTER (0–9, A–Z) MODE ----------
+  // ---------- MULTI-CHARACTER MODE ("alnum" OR "full62") ----------
   const tokens = segmentCharactersOnCanvas();
   if (strokeCount === 0 || tokens.length === 0) {
     resetInspector();
     guessOutput.innerHTML =
-      "<strong>Empty canvas:</strong> Write one or more characters (0–9, A–Z) left-to-right before submitting.";
+      "<strong>Empty canvas:</strong> Write one or more characters left-to-right before submitting.";
     return;
   }
 
-  let assembledText = "";
-  let firstCharIdx = -1;
-  let confSum = 0;
-  let charCount = 0;
-
-  lastSegments = tokens.map((tok, idx) => {
+  lastSegments = tokens.map((tok) => {
     if (tok.isSpace) {
-      assembledText += " ";
       return { isSpace: true };
     }
 
@@ -1724,15 +1850,28 @@ submitBtn.addEventListener("click", () => {
 
     const { grid, inkSum } = extractRegion16x16(sx, sy, sw, sh, 2);
     const forward = predictForward(grid, model);
-    const run = { ...forward, inkSum };
-    const top1 = forward.ranked[0];
+    return { isSpace: false, box: tok.box, run: { ...forward, inkSum } };
+  });
 
+  if (recognitionMode === "full62" && typeof applySequenceContextRescoring === "function") {
+    applySequenceContextRescoring(lastSegments, model.labels);
+  }
+
+  let assembledText = "";
+  let firstCharIdx = -1;
+  let confSum = 0;
+  let charCount = 0;
+
+  lastSegments.forEach((seg, idx) => {
+    if (seg.isSpace) {
+      assembledText += " ";
+      return;
+    }
+    const top1 = seg.run.ranked[0];
     assembledText += top1.label;
     confSum += top1.prob;
     charCount += 1;
     if (firstCharIdx === -1) firstCharIdx = idx;
-
-    return { isSpace: false, box: tok.box, run };
   });
 
   if (firstCharIdx === -1) {
@@ -1741,10 +1880,14 @@ submitBtn.addEventListener("click", () => {
   }
 
   const avgConf = ((confSum / Math.max(1, charCount)) * 100).toFixed(1);
+  const modeNote =
+    recognitionMode === "full62"
+      ? " · sequence context enabled"
+      : "";
   replayAnimBtn.disabled = false;
   guessOutput.classList.remove("doodle");
   guessOutput.innerHTML = `
-    <strong>AI Read: "${assembledText}"</strong> (${charCount} character${charCount === 1 ? "" : "s"} · ${avgConf}% avg confidence)
+    <strong>AI Read: "${assembledText}"</strong> (${charCount} character${charCount === 1 ? "" : "s"} · ${avgConf}% avg confidence${modeNote})
     <br /><small>Click any character card below to inspect its 16×16 grid, pathways, and math.</small>
   `;
 
