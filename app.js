@@ -18,24 +18,35 @@ const brushSizeValue = document.getElementById("brushSizeValue");
 const toolSelect = document.getElementById("toolSelect");
 const clearBtn = document.getElementById("clearBtn");
 const submitBtn = document.getElementById("submitBtn");
+const vizModeBtn = document.getElementById("vizModeBtn");
 const resetZoomBtn = document.getElementById("resetZoomBtn");
 const replayAnimBtn = document.getElementById("replayAnimBtn");
-const vizModeBtn = document.getElementById("vizModeBtn");
+const modeDigitBtn = document.getElementById("modeDigitBtn");
+const modeAlnumBtn = document.getElementById("modeAlnumBtn");
+const archTag = document.getElementById("archTag");
+const topbarDesc = document.getElementById("topbarDesc");
+const topbarRules = document.getElementById("topbarRules");
 const guessOutput = document.getElementById("guessOutput");
 const strokeMeta = document.getElementById("strokeMeta");
 const activeZoneNote = document.getElementById("activeZoneNote");
+const sequenceStripWrap = document.getElementById("sequenceStripWrap");
+const sequenceStrip = document.getElementById("sequenceStrip");
+const previewHeading = document.getElementById("previewHeading");
+const probHeading = document.getElementById("probHeading");
 const probBars = document.getElementById("probBars");
 const mathAllSteps = document.getElementById("mathAllSteps");
 const thinkingStatus = document.getElementById("thinkingStatus");
 
 const GRID_SIZE = 16;
 
-// Wide canvas (560x340) with a centered 340x340 active square (x: 110..450, y: 0..340)
+// Single-digit centered square (x: 110..450, y: 0..340)
 const ACTIVE_SIZE = Math.min(drawCanvas.width, drawCanvas.height); // 340
 const ACTIVE_X = (drawCanvas.width - ACTIVE_SIZE) / 2; // 110
 const ACTIVE_Y = (drawCanvas.height - ACTIVE_SIZE) / 2; // 0
 
-// Network visualizer modes
+const MIN_ZOOM = 1.0;
+const MAX_ZOOM = 4.5;
+
 const VIZ_MODE_STORAGE_KEY = "handwriting_nn_viz_mode";
 const VIZ_MODES = [
   { id: "realtime", label: "View: Real-Time", className: "" },
@@ -43,32 +54,16 @@ const VIZ_MODES = [
   { id: "full", label: "View: Full Mesh", className: "mode-full" },
 ];
 
-// Network visualizer camera constraints (clamped so zoom never goes too deep or out)
-const MIN_ZOOM = 1.0;
-const MAX_ZOOM = 4.5;
-
-let currentVizMode = loadSavedVizMode();
-let fullMeshCache = null; // Offscreen static faint-wire cache so Full Mesh stays smooth
-
 const TOOL_PRESETS = {
-  pen: {
-    sizeScale: 1.0,
-    alpha: 1.0,
-    composite: "source-over",
-    pressureSensitive: false,
-  },
-  brush: {
-    sizeScale: 1.2,
-    alpha: 0.92,
-    composite: "source-over",
-    pressureSensitive: true,
-  },
-  eraser: {
-    sizeScale: 1.9,
-    alpha: 1.0,
-    composite: "destination-out",
-    pressureSensitive: false,
-  },
+  pen: { sizeScale: 1.0, alpha: 1.0, composite: "source-over", pressureSensitive: false },
+  brush: { sizeScale: 1.2, alpha: 0.92, composite: "source-over", pressureSensitive: true },
+  eraser: { sizeScale: 1.9, alpha: 1.0, composite: "destination-out", pressureSensitive: false },
+};
+
+let recognitionMode = "digit"; // "digit" | "alnum"
+const modelCache = {
+  digit: null,
+  alnum: null,
 };
 
 let currentTool = toolSelect.value || "pen";
@@ -80,11 +75,15 @@ let lastPointerType = "none";
 let lastPoint = null;
 let hoverPoint = null;
 let hoverPressure = 0.5;
-let modelData = null;
 
 let lastRun = null;
+let lastSegments = []; // [{ box, isSpace, run, index }]
+let selectedSegmentIdx = -1;
 let currentWaveProgress = 1;
 let animFrameId = null;
+
+let currentVizMode = loadSavedVizMode();
+let fullMeshCache = null;
 
 // Network visualizer zoom & pan state
 let netZoom = 1.0;
@@ -98,6 +97,10 @@ let pinchStartMid = null;
 
 inkCtx.lineCap = "round";
 inkCtx.lineJoin = "round";
+
+function getActiveModel() {
+  return modelCache[recognitionMode];
+}
 
 function loadSavedVizMode() {
   try {
@@ -140,11 +143,7 @@ function syncNetCanvasResolution() {
 function renderLatex(texString) {
   if (window.katex && typeof window.katex.renderToString === "function") {
     try {
-      const html = window.katex.renderToString(texString, {
-        throwOnError: true,
-        strict: false,
-      });
-      return html;
+      return window.katex.renderToString(texString, { throwOnError: true, strict: false });
     } catch (_) {
       return `<span class="katex-fallback">${texString}</span>`;
     }
@@ -158,10 +157,7 @@ function renderInlineMath(htmlString) {
   }
   return htmlString.replace(/\$([^$\n]+?)\$/g, (_, tex) => {
     try {
-      const rendered = window.katex.renderToString(tex, {
-        throwOnError: true,
-        strict: false,
-      });
+      const rendered = window.katex.renderToString(tex, { throwOnError: true, strict: false });
       return `<span class="inline-math">${rendered}</span>`;
     } catch (_) {
       return `$${tex}$`;
@@ -170,7 +166,7 @@ function renderInlineMath(htmlString) {
 }
 
 window.addEventListener("load", () => {
-  if (lastRun && modelData) {
+  if (lastRun && getActiveModel()) {
     renderAllSteps(lastRun);
   }
 });
@@ -178,7 +174,6 @@ window.addEventListener("load", () => {
 function getEffectiveBrushSize(pointerType, pressure) {
   const preset = TOOL_PRESETS[currentTool];
   const base = Math.max(2, baseBrushSize * preset.sizeScale);
-
   if (preset.pressureSensitive && pointerType === "pen" && typeof pressure === "number" && pressure > 0) {
     const clamped = Math.max(0.05, Math.min(1, pressure));
     return base * (0.4 + clamped * 1.5);
@@ -188,21 +183,50 @@ function getEffectiveBrushSize(pointerType, pressure) {
 
 function redrawDisplayCanvas() {
   ctx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
-
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, drawCanvas.width, drawCanvas.height);
-
   ctx.drawImage(inkCanvas, 0, 0);
 
   ctx.save();
-  ctx.fillStyle = "rgba(15, 23, 42, 0.22)";
-  ctx.fillRect(0, 0, ACTIVE_X, drawCanvas.height);
-  ctx.fillRect(ACTIVE_X + ACTIVE_SIZE, 0, drawCanvas.width - (ACTIVE_X + ACTIVE_SIZE), drawCanvas.height);
+  if (recognitionMode === "digit") {
+    ctx.fillStyle = "rgba(15, 23, 42, 0.22)";
+    ctx.fillRect(0, 0, ACTIVE_X, drawCanvas.height);
+    ctx.fillRect(ACTIVE_X + ACTIVE_SIZE, 0, drawCanvas.width - (ACTIVE_X + ACTIVE_SIZE), drawCanvas.height);
 
-  ctx.setLineDash([6, 5]);
-  ctx.strokeStyle = "rgba(2, 132, 199, 0.75)";
-  ctx.lineWidth = 1.5;
-  ctx.strokeRect(ACTIVE_X + 0.75, ACTIVE_Y + 0.75, ACTIVE_SIZE - 1.5, ACTIVE_SIZE - 1.5);
+    ctx.setLineDash([6, 5]);
+    ctx.strokeStyle = "rgba(2, 132, 199, 0.75)";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(ACTIVE_X + 0.75, ACTIVE_Y + 0.75, ACTIVE_SIZE - 1.5, ACTIVE_SIZE - 1.5);
+  } else {
+    // Full-canvas writing guide for multi-character sequences
+    ctx.setLineDash([5, 5]);
+    ctx.strokeStyle = "rgba(2, 132, 199, 0.45)";
+    ctx.lineWidth = 1.25;
+    ctx.strokeRect(8, 8, drawCanvas.width - 16, drawCanvas.height - 16);
+
+    // Subtle baseline guide
+    ctx.beginPath();
+    ctx.moveTo(20, drawCanvas.height * 0.74);
+    ctx.lineTo(drawCanvas.width - 20, drawCanvas.height * 0.74);
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+    ctx.stroke();
+
+    // Draw detected character bounding boxes if available
+    ctx.setLineDash([]);
+    lastSegments.forEach((seg, idx) => {
+      if (seg.isSpace || !seg.box) return;
+      const isSelected = idx === selectedSegmentIdx;
+      const { minX, minY, maxX, maxY } = seg.box;
+      ctx.strokeStyle = isSelected ? "#0284c7" : "#16a34a";
+      ctx.lineWidth = isSelected ? 2.2 : 1.5;
+      ctx.strokeRect(minX - 3, minY - 3, maxX - minX + 6, maxY - minY + 6);
+
+      const tag = seg.run ? seg.run.ranked[0].label : "?";
+      ctx.font = "bold 12px ui-monospace, monospace";
+      ctx.fillStyle = isSelected ? "#0284c7" : "#15803d";
+      ctx.fillText(tag, minX - 2, Math.max(14, minY - 6));
+    });
+  }
   ctx.restore();
 
   if (hoverPoint) {
@@ -221,17 +245,69 @@ function redrawDisplayCanvas() {
   }
 }
 
-async function loadModel() {
+async function ensureModelLoaded(mode) {
+  if (modelCache[mode]) return modelCache[mode];
+  const url = mode === "digit" ? "./model/weights.json" : "./model/alnum_weights.json";
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) throw new Error(`HTTP ${res.status} loading ${url}`);
+  const data = await res.json();
+  modelCache[mode] = data;
+  return data;
+}
+
+function updateArchTag() {
+  const m = getActiveModel();
+  if (m && m.b1 && m.b2 && m.b3) {
+    archTag.textContent = `256→${m.b1.length}→${m.b2.length}→${m.b3.length}`;
+  } else {
+    archTag.textContent = recognitionMode === "digit" ? "256→1024→512→10" : "256→1024→512→36";
+  }
+}
+
+async function switchRecognitionMode(newMode) {
+  if (recognitionMode === newMode && getActiveModel()) return;
+  recognitionMode = newMode;
+
+  modeDigitBtn.classList.toggle("active", newMode === "digit");
+  modeAlnumBtn.classList.toggle("active", newMode === "alnum");
+
+  if (newMode === "digit") {
+    topbarDesc.innerHTML =
+      'Draw a single digit (<strong>0–9</strong>) inside the highlighted <strong>center square</strong> of the canvas, then click <strong>Submit</strong>. Non-digits or messy strokes are flagged as a <strong>doodle or scribble</strong>.';
+    topbarRules.innerHTML =
+      "<strong>Rules &amp; Limits:</strong> Use bold strokes so details survive 16×16 scaling · Outer left/right margins are outside the active square and ignored.";
+    activeZoneNote.textContent = `Active zone: center ${ACTIVE_SIZE}×${ACTIVE_SIZE} square`;
+    sequenceStripWrap.classList.add("hidden");
+  } else {
+    topbarDesc.innerHTML =
+      'Write one or more characters (<strong>0–9, A–Z</strong>) left-to-right anywhere inside the canvas, then click <strong>Submit</strong>. Leave small gaps between characters and larger gaps between words.';
+    topbarRules.innerHTML =
+      "<strong>Phase 2A (36 Classes):</strong> Digits 0–9 + Uppercase A–Z · Click any detected character card below to inspect its pathways and math.";
+    activeZoneNote.textContent = `Active zone: full ${drawCanvas.width}×${drawCanvas.height} canvas`;
+  }
+
+  resetInspector();
+  redrawDisplayCanvas();
+  updateArchTag();
+
+  guessOutput.innerHTML =
+    newMode === "digit"
+      ? "Loading digit weights…"
+      : "Loading 36-class (0–9, A–Z) weights…";
+
   try {
-    const res = await fetch("./model/weights.json", { cache: "no-store" });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    modelData = await res.json();
+    await ensureModelLoaded(newMode);
+    updateArchTag();
     guessOutput.innerHTML =
-      'Model ready — draw a digit (<strong>0–9</strong>) in the center square and click <strong>Submit</strong>.';
+      newMode === "digit"
+        ? 'Model ready — draw a digit (<strong>0–9</strong>) in the center square and click <strong>Submit</strong>.'
+        : '36-class model ready — write characters (<strong>0–9, A–Z</strong>) left-to-right and click <strong>Submit</strong>.';
   } catch (err) {
-    console.error("Failed to load model/weights.json:", err);
+    console.error(err);
     guessOutput.innerHTML =
-      '<strong>Model not loaded:</strong> Make sure <code>model/weights.json</code> is served over HTTP or GitHub Pages.';
+      newMode === "alnum"
+        ? '<strong>36-class model not found:</strong> Run <code>python train_alnum.py</code> first to generate <code>model/alnum_weights.json</code>.'
+        : '<strong>Model not loaded:</strong> Make sure <code>model/weights.json</code> exists.';
   }
 }
 
@@ -319,15 +395,18 @@ function cancelAnimation() {
 function resetInspector() {
   cancelAnimation();
   lastRun = null;
+  lastSegments = [];
+  selectedSegmentIdx = -1;
   currentWaveProgress = 1;
   replayAnimBtn.disabled = true;
-  activeZoneNote.textContent = `Active zone: center ${ACTIVE_SIZE}×${ACTIVE_SIZE} square`;
+  sequenceStripWrap.classList.add("hidden");
+  sequenceStrip.innerHTML = "";
   guessOutput.classList.remove("doodle");
-  thinkingStatus.textContent = "Idle — draw in the center square and click Submit.";
+  thinkingStatus.textContent = "Idle — draw in the canvas and click Submit.";
   probBars.innerHTML = '<span class="muted-copy">No prediction yet.</span>';
   mathAllSteps.innerHTML = `
     <p class="muted-copy">
-      Submit a single digit (<strong>0–9</strong>) to view all four steps with LaTeX formulas and code.
+      Submit a character or word to view all four steps with LaTeX formulas and code.
     </p>
   `;
   resetNetView();
@@ -350,8 +429,13 @@ function clearCanvas() {
   redrawDisplayCanvas();
 
   guessOutput.innerHTML =
-    'Cleared. Draw a single digit (<strong>0–9</strong>) in the center square and click <strong>Submit</strong>.';
+    recognitionMode === "digit"
+      ? 'Cleared. Draw a single digit (<strong>0–9</strong>) in the center square and click <strong>Submit</strong>.'
+      : 'Cleared. Write characters (<strong>0–9, A–Z</strong>) left-to-right and click <strong>Submit</strong>.';
 }
+
+modeDigitBtn.addEventListener("click", () => switchRecognitionMode("digit"));
+modeAlnumBtn.addEventListener("click", () => switchRecognitionMode("alnum"));
 
 colorButtons.forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -378,8 +462,6 @@ toolSelect.addEventListener("change", () => {
   redrawDisplayCanvas();
 });
 
-resetZoomBtn.addEventListener("click", resetNetView);
-
 vizModeBtn.addEventListener("click", () => {
   const idx = VIZ_MODES.findIndex((m) => m.id === currentVizMode);
   const next = VIZ_MODES[(idx + 1) % VIZ_MODES.length];
@@ -397,7 +479,9 @@ vizModeBtn.addEventListener("click", () => {
   }
 });
 
-// ---------- NETWORK VISUALIZER ZOOM & PAN (MOUSE WHEEL + LEFT DRAG + TOUCH PINCH/PAN) ----------
+resetZoomBtn.addEventListener("click", resetNetView);
+
+// ---------- NETWORK VISUALIZER ZOOM & PAN ----------
 netCanvas.addEventListener(
   "wheel",
   (event) => {
@@ -413,10 +497,8 @@ function getPinchMetrics() {
   const pts = Array.from(activeNetPointers.values());
   if (pts.length < 2) return null;
   const [p1, p2] = pts;
-  const dx = p2.x - p1.x;
-  const dy = p2.y - p1.y;
   return {
-    dist: Math.max(1, Math.hypot(dx, dy)),
+    dist: Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y)),
     midX: (p1.x + p2.x) / 2,
     midY: (p1.y + p2.y) / 2,
   };
@@ -424,7 +506,6 @@ function getPinchMetrics() {
 
 netCanvas.addEventListener("pointerdown", (event) => {
   if (event.pointerType === "mouse" && event.button !== 0) return;
-
   event.preventDefault();
   netCanvas.setPointerCapture(event.pointerId);
   const pt = getCanvasCoords(netCanvas, event);
@@ -455,7 +536,6 @@ netCanvas.addEventListener("pointermove", (event) => {
   if (activeNetPointers.size >= 2) {
     const metrics = getPinchMetrics();
     if (!metrics) return;
-
     if (!pinchStartDist || !pinchStartMid) {
       pinchStartDist = metrics.dist;
       pinchStartMid = { x: metrics.midX, y: metrics.midY };
@@ -466,9 +546,7 @@ netCanvas.addEventListener("pointermove", (event) => {
     const panDeltaX = metrics.midX - pinchStartMid.x;
     const panDeltaY = metrics.midY - pinchStartMid.y;
 
-    if (Math.abs(scaleRatio - 1) > 0.005) {
-      zoomNetAt(metrics.midX, metrics.midY, scaleRatio);
-    }
+    if (Math.abs(scaleRatio - 1) > 0.005) zoomNetAt(metrics.midX, metrics.midY, scaleRatio);
     if (Math.abs(panDeltaX) > 0.2 || Math.abs(panDeltaY) > 0.2) {
       netPanX += panDeltaX;
       netPanY += panDeltaY;
@@ -497,12 +575,10 @@ function handleNetPointerEnd(event) {
     netCanvas.releasePointerCapture(event.pointerId);
   }
   activeNetPointers.delete(event.pointerId);
-
   if (activeNetPointers.size < 2) {
     pinchStartDist = null;
     pinchStartMid = null;
   }
-
   if (activeNetPointers.size === 1) {
     const remaining = Array.from(activeNetPointers.values())[0];
     lastNetDragPt = { ...remaining };
@@ -553,12 +629,8 @@ drawCanvas.addEventListener("pointerdown", (event) => {
 
 drawCanvas.addEventListener("pointermove", (event) => {
   const pt = getCanvasCoords(drawCanvas, event);
-  if (event.pointerType) {
-    lastPointerType = event.pointerType;
-  }
-  if (event.pressure > 0) {
-    hoverPressure = event.pressure;
-  }
+  if (event.pointerType) lastPointerType = event.pointerType;
+  if (event.pressure > 0) hoverPressure = event.pressure;
   hoverPoint = pt;
 
   if (!isDrawing) {
@@ -585,10 +657,7 @@ function stopDrawing(event) {
   if (!isDrawing) return;
   isDrawing = false;
   lastPoint = null;
-
-  if (event && event.pointerType === "touch") {
-    hoverPoint = null;
-  }
+  if (event && event.pointerType === "touch") hoverPoint = null;
   redrawDisplayCanvas();
 }
 
@@ -601,37 +670,25 @@ drawCanvas.addEventListener("pointerleave", () => {
   }
 });
 
-function extractCenteredSquare16x16() {
-  const squareTemp = document.createElement("canvas");
-  squareTemp.width = ACTIVE_SIZE;
-  squareTemp.height = ACTIVE_SIZE;
-  const sqCtx = squareTemp.getContext("2d");
-  sqCtx.fillStyle = "#ffffff";
-  sqCtx.fillRect(0, 0, ACTIVE_SIZE, ACTIVE_SIZE);
-  sqCtx.drawImage(
-    inkCanvas,
-    ACTIVE_X,
-    ACTIVE_Y,
-    ACTIVE_SIZE,
-    ACTIVE_SIZE,
-    0,
-    0,
-    ACTIVE_SIZE,
-    ACTIVE_SIZE
-  );
+// ---------- NORMALIZATION & MULTI-CHARACTER SEGMENTATION ----------
+function extractRegion16x16(srcX, srcY, srcW, srcH, padPx = 16) {
+  const regionCanvas = document.createElement("canvas");
+  regionCanvas.width = srcW;
+  regionCanvas.height = srcH;
+  const rCtx = regionCanvas.getContext("2d");
+  rCtx.fillStyle = "#ffffff";
+  rCtx.fillRect(0, 0, srcW, srcH);
+  rCtx.drawImage(inkCanvas, srcX, srcY, srcW, srcH, 0, 0, srcW, srcH);
 
-  const w = squareTemp.width;
-  const h = squareTemp.height;
-  const data = sqCtx.getImageData(0, 0, w, h).data;
-
-  let minX = w;
-  let minY = h;
+  const data = rCtx.getImageData(0, 0, srcW, srcH).data;
+  let minX = srcW;
+  let minY = srcH;
   let maxX = -1;
   let maxY = -1;
 
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const idx = (y * w + x) * 4;
+  for (let y = 0; y < srcH; y++) {
+    for (let x = 0; x < srcW; x++) {
+      const idx = (y * srcW + x) * 4;
       const lum = (0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2]) / 255;
       if (lum < 0.86) {
         if (x < minX) minX = x;
@@ -646,11 +703,10 @@ function extractCenteredSquare16x16() {
     return { grid: new Array(GRID_SIZE * GRID_SIZE).fill(0), inkSum: 0 };
   }
 
-  const pad = 16;
-  minX = Math.max(0, minX - pad);
-  minY = Math.max(0, minY - pad);
-  maxX = Math.min(w - 1, maxX + pad);
-  maxY = Math.min(h - 1, maxY + pad);
+  minX = Math.max(0, minX - padPx);
+  minY = Math.max(0, minY - padPx);
+  maxX = Math.min(srcW - 1, maxX + padPx);
+  maxY = Math.min(srcH - 1, maxY + padPx);
 
   const boxW = Math.max(1, maxX - minX + 1);
   const boxH = Math.max(1, maxY - minY + 1);
@@ -669,7 +725,7 @@ function extractCenteredSquare16x16() {
   const startX = (GRID_SIZE - drawW) / 2;
   const startY = (GRID_SIZE - drawH) / 2;
 
-  sCtx.drawImage(squareTemp, minX, minY, boxW, boxH, startX, startY, drawW, drawH);
+  sCtx.drawImage(regionCanvas, minX, minY, boxW, boxH, startX, startY, drawW, drawH);
 
   const rawData = sCtx.getImageData(0, 0, GRID_SIZE, GRID_SIZE).data;
   const rawGrid = new Array(GRID_SIZE * GRID_SIZE).fill(0);
@@ -719,6 +775,10 @@ function extractCenteredSquare16x16() {
     return norm;
   });
 
+  return { grid, inkSum };
+}
+
+function renderPreview16x16(grid) {
   previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
   const cellW = previewCanvas.width / GRID_SIZE;
   const cellH = previewCanvas.height / GRID_SIZE;
@@ -731,8 +791,135 @@ function extractCenteredSquare16x16() {
       previewCtx.fillRect(col * cellW, row * cellH, cellW, cellH);
     }
   }
+}
 
-  return { grid, inkSum };
+/**
+ * Finds connected ink components across the full canvas, merges vertically stacked /
+ * horizontally overlapping strokes (e.g. broken crossbars), sorts left-to-right,
+ * and inserts space tokens when horizontal gaps exceed 0.55x average character width.
+ */
+function segmentCharactersOnCanvas() {
+  const w = inkCanvas.width;
+  const h = inkCanvas.height;
+  const imgData = inkCtx.getImageData(0, 0, w, h).data;
+
+  // 2x downsampled mask for fast connected-component labeling
+  const step = 2;
+  const gw = Math.floor(w / step);
+  const gh = Math.floor(h / step);
+  const mask = new Uint8Array(gw * gh);
+  const visited = new Uint8Array(gw * gh);
+
+  for (let gy = 0; gy < gh; gy++) {
+    for (let gx = 0; gx < gw; gx++) {
+      const idx = (gy * step * w + gx * step) * 4;
+      const alpha = imgData[idx + 3];
+      if (alpha > 40) {
+        mask[gy * gw + gx] = 1;
+      }
+    }
+  }
+
+  const rawBoxes = [];
+  const stackX = new Int32Array(gw * gh);
+  const stackY = new Int32Array(gw * gh);
+
+  for (let y = 0; y < gh; y++) {
+    for (let x = 0; x < gw; x++) {
+      const start = y * gw + x;
+      if (!mask[start] || visited[start]) continue;
+
+      let top = 0;
+      stackX[top] = x;
+      stackY[top] = y;
+      visited[start] = 1;
+
+      let minX = x;
+      let maxX = x;
+      let minY = y;
+      let maxY = y;
+      let count = 0;
+
+      while (top >= 0) {
+        const cx = stackX[top];
+        const cy = stackY[top];
+        top -= 1;
+        count += 1;
+
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= gh) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = cx + dx;
+            if (nx < 0 || nx >= gw) continue;
+            const nIdx = ny * gw + nx;
+            if (mask[nIdx] && !visited[nIdx]) {
+              visited[nIdx] = 1;
+              top += 1;
+              stackX[top] = nx;
+              stackY[top] = ny;
+            }
+          }
+        }
+      }
+
+      // Ignore tiny stray specks (< 6 grid pixels)
+      if (count >= 6) {
+        rawBoxes.push({
+          minX: minX * step,
+          minY: minY * step,
+          maxX: (maxX + 1) * step,
+          maxY: (maxY + 1) * step,
+        });
+      }
+    }
+  }
+
+  if (rawBoxes.length === 0) return [];
+
+  rawBoxes.sort((a, b) => a.minX - b.minX);
+
+  // Merge components that strongly overlap horizontally (multi-stroke characters like H, A, T, E)
+  const merged = [];
+  for (const box of rawBoxes) {
+    if (merged.length === 0) {
+      merged.push({ ...box });
+      continue;
+    }
+    const prev = merged[merged.length - 1];
+    const overlapX = Math.min(prev.maxX, box.maxX) - Math.max(prev.minX, box.minX);
+    const minW = Math.min(prev.maxX - prev.minX, box.maxX - box.minX);
+    if (minW > 0 && overlapX / minW > 0.48) {
+      prev.minX = Math.min(prev.minX, box.minX);
+      prev.minY = Math.min(prev.minY, box.minY);
+      prev.maxX = Math.max(prev.maxX, box.maxX);
+      prev.maxY = Math.max(prev.maxY, box.maxY);
+    } else {
+      merged.push({ ...box });
+    }
+  }
+
+  const avgWidth =
+    merged.reduce((acc, b) => acc + (b.maxX - b.minX), 0) / Math.max(1, merged.length);
+  const spaceGapThreshold = Math.max(24, avgWidth * 0.58);
+
+  const tokens = [];
+  merged.forEach((box, idx) => {
+    if (idx > 0) {
+      const gap = box.minX - merged[idx - 1].maxX;
+      if (gap > spaceGapThreshold) {
+        tokens.push({ isSpace: true });
+      }
+    }
+    tokens.push({ isSpace: false, box });
+  });
+
+  return tokens;
 }
 
 function relu(z) {
@@ -804,7 +991,7 @@ function classifyWithDoodleGuard(inkSum, forwardResult) {
     };
   }
 
-    if (top1.prob < 0.48 || margin < 0.16) {
+  if (top1.prob < 0.48 || margin < 0.16) {
     return {
       isDoodle: true,
       reason: `Uncertain shape (${(top1.prob * 100).toFixed(1)}% top, ${(margin * 100).toFixed(1)}% margin over "${top2.label}").`,
@@ -814,15 +1001,26 @@ function classifyWithDoodleGuard(inkSum, forwardResult) {
   return { isDoodle: false };
 }
 
-function renderProbBars(probs, labels, topLabel, isDoodle) {
+function renderProbBars(forwardResult, labels, topLabel, isDoodle) {
   probBars.innerHTML = "";
-  probs.forEach((p, idx) => {
-    const pct = (p * 100).toFixed(1);
-    const isTop = !isDoodle && labels[idx] === topLabel;
+  const { probs, ranked } = forwardResult;
+
+  // For 10 classes show all 10; for 36 classes show top 10 ranked probabilities cleanly
+  const itemsToShow =
+    labels.length <= 12
+      ? probs.map((p, idx) => ({ label: labels[idx], prob: p }))
+      : ranked.slice(0, 10);
+
+  probHeading.textContent =
+    labels.length <= 12 ? "Class Probabilities" : "Top 10 Class Probabilities (of 36)";
+
+  itemsToShow.forEach(({ label, prob }) => {
+    const pct = (prob * 100).toFixed(1);
+    const isTop = !isDoodle && label === topLabel;
     const row = document.createElement("div");
     row.className = "prob-row";
     row.innerHTML = `
-      <span>${labels[idx]}</span>
+      <span>${label}</span>
       <div class="prob-track">
         <div class="prob-fill ${isTop ? "top" : ""}" style="width: ${pct}%"></div>
       </div>
@@ -864,11 +1062,9 @@ function getFullMeshBackgroundCache(cssW, cssH, dpr, h1Len, h2Len, outLen, layou
 
   const { inputCenterX, h1X, h2X, outX, gridBox, h1Ys, h2Ys, outYs } = layout;
 
-  // Faint unactivated baseline mesh across all layers
   octx.lineWidth = 0.45;
   octx.strokeStyle = "rgba(148, 163, 184, 0.045)";
 
-  // Input (sampled 64 points) -> all H1
   for (let i = 0; i < 256; i += 4) {
     const row = Math.floor(i / GRID_SIZE);
     const col = i % GRID_SIZE;
@@ -882,7 +1078,6 @@ function getFullMeshBackgroundCache(cssW, cssH, dpr, h1Len, h2Len, outLen, layou
     }
   }
 
-  // H1 -> H2 faint unactivated connections
   octx.strokeStyle = "rgba(148, 163, 184, 0.022)";
   for (let j = 0; j < h1Len; j += 2) {
     for (let k = 0; k < h2Len; k += 2) {
@@ -893,7 +1088,6 @@ function getFullMeshBackgroundCache(cssW, cssH, dpr, h1Len, h2Len, outLen, layou
     }
   }
 
-  // H2 -> Out faint unactivated connections
   octx.strokeStyle = "rgba(148, 163, 184, 0.055)";
   for (let k = 0; k < h2Len; k++) {
     for (let m = 0; m < outLen; m++) {
@@ -910,6 +1104,7 @@ function getFullMeshBackgroundCache(cssW, cssH, dpr, h1Len, h2Len, outLen, layou
 
 function drawNetworkScene(run, waveProgress = 1) {
   currentWaveProgress = waveProgress;
+  const model = getActiveModel();
   const rect = netCanvas.getBoundingClientRect();
   const cssW = Math.max(280, rect.width || 380);
   const cssH = Math.max(150, rect.height || 250);
@@ -919,13 +1114,19 @@ function drawNetworkScene(run, waveProgress = 1) {
   netCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   netCtx.clearRect(0, 0, cssW, cssH);
 
-  if (!run || !modelData) {
+  if (!run || !model) {
     netCtx.restore();
     return;
   }
 
-  const { x, a1, a2, probs } = run;
-  const { W1, W2, W3, labels } = modelData;
+  const { x, a1, a2, probs, ranked } = run;
+  const { W1, W2, W3, labels } = model;
+
+  // When output has 36 classes, display top 10 output nodes cleanly in the visualizer
+  const displayOutIndices =
+    probs.length <= 12
+      ? probs.map((_, idx) => idx)
+      : ranked.slice(0, 10).map((r) => r.idx);
 
   const gridBox = Math.min(44, Math.max(30, cssH * 0.18));
   const labelColWidth = 54;
@@ -945,7 +1146,7 @@ function drawNetworkScene(run, waveProgress = 1) {
 
   const maxA1 = Math.max(...a1, 0.001);
   const maxA2 = Math.max(...a2, 0.001);
-  const outYs = evenlySpacedY(probs.length, 24, 16, cssH);
+  const outYs = evenlySpacedY(displayOutIndices.length, 24, 16, cssH);
 
   const g1 = Math.max(0, Math.min(1, waveProgress * 3));
   const g2 = Math.max(0, Math.min(1, (waveProgress - 0.28) * 3.2));
@@ -955,7 +1156,6 @@ function drawNetworkScene(run, waveProgress = 1) {
   let h2Label = `H2(${a2.length})`;
 
   if (currentVizMode === "textbook") {
-    // Distilled clean schematic (18 -> 10 -> 10) with full symmetric mesh
     const tbH1 = bucketActivations(a1, 18);
     const tbH2 = bucketActivations(a2, 10);
     const tbMax1 = Math.max(...tbH1, 0.001);
@@ -965,7 +1165,6 @@ function drawNetworkScene(run, waveProgress = 1) {
     h1Label = "H1(18)";
     h2Label = "H2(10)";
 
-    // Sampled input anchor points -> all 18 textbook H1 nodes
     for (let i = 0; i < x.length; i += 8) {
       const row = Math.floor(i / GRID_SIZE);
       const col = i % GRID_SIZE;
@@ -987,7 +1186,6 @@ function drawNetworkScene(run, waveProgress = 1) {
       }
     }
 
-    // All 18 H1 -> all 10 H2
     for (let j = 0; j < tbH1.length; j++) {
       const n1 = tbH1[j] / tbMax1;
       for (let k = 0; k < tbH2.length; k++) {
@@ -1005,10 +1203,9 @@ function drawNetworkScene(run, waveProgress = 1) {
       }
     }
 
-    // All 10 H2 -> all 10 Output
     for (let k = 0; k < tbH2.length; k++) {
       const n2 = tbH2[k] / tbMax2;
-      for (let m = 0; m < probs.length; m++) {
+      displayOutIndices.forEach((m, dispIdx) => {
         const p = probs[m];
         const strength = n2 * p;
         netCtx.strokeStyle =
@@ -1018,12 +1215,11 @@ function drawNetworkScene(run, waveProgress = 1) {
         netCtx.lineWidth = (0.65 + strength * 1.9) * strokeBoost;
         netCtx.beginPath();
         netCtx.moveTo(h2X, tbH2Ys[k]);
-        netCtx.lineTo(outX, outYs[m]);
+        netCtx.lineTo(outX, outYs[dispIdx]);
         netCtx.stroke();
-      }
+      });
     }
 
-    // Textbook circular ringed nodes
     tbH1Ys.forEach((ny, j) => {
       const norm = tbH1[j] / tbMax1;
       const r = Math.max(2.2, 3.6 * radiusScale);
@@ -1048,26 +1244,23 @@ function drawNetworkScene(run, waveProgress = 1) {
       netCtx.stroke();
     });
   } else {
-    // "realtime" OR "full" mode on the true 1024 -> 512 layers
     const h1Ys = evenlySpacedY(a1.length, 18, 10, cssH);
     const h2Ys = evenlySpacedY(a2.length, 22, 14, cssH);
     const isFull = currentVizMode === "full";
 
     if (isFull) {
-      const bgMesh = getFullMeshBackgroundCache(cssW, cssH, dpr, a1.length, a2.length, probs.length, {
-        inputCenterX,
-        h1X,
-        h2X,
-        outX,
-        gridBox,
-        h1Ys,
-        h2Ys,
-        outYs,
-      });
+      const bgMesh = getFullMeshBackgroundCache(
+        cssW,
+        cssH,
+        dpr,
+        a1.length,
+        a2.length,
+        displayOutIndices.length,
+        { inputCenterX, h1X, h2X, outX, gridBox, h1Ys, h2Ys, outYs }
+      );
       netCtx.drawImage(bgMesh, 0, 0, cssW, cssH);
     }
 
-    // Active Input -> H1 pathways
     const inStep = isFull ? 2 : 4;
     const h1Step = isFull ? 1 : 2;
     const thresh1 = isFull ? 0.05 : 0.16;
@@ -1095,7 +1288,6 @@ function drawNetworkScene(run, waveProgress = 1) {
       }
     }
 
-    // Active H1 -> H2 pathways
     const stepH1 = isFull ? 1 : Math.max(1, Math.floor(a1.length / 256));
     const stepH2 = isFull ? 1 : Math.max(1, Math.floor(a2.length / 256));
     const thresh2 = isFull ? 0.055 : 0.14;
@@ -1118,14 +1310,13 @@ function drawNetworkScene(run, waveProgress = 1) {
       }
     }
 
-    // Active H2 -> Out pathways
     const thresh3 = isFull ? 0.05 : 0.14;
     for (let k = 0; k < a2.length; k += stepH2) {
       if (a2[k] <= (isFull ? 0.01 : 0.05)) continue;
-      for (let m = 0; m < probs.length; m++) {
+      displayOutIndices.forEach((m, dispIdx) => {
         const wVal = W3[k][m];
         const s = Math.abs(wVal) * (a2[k] / maxA2);
-        if (s < thresh3) continue;
+        if (s < thresh3) return;
         netCtx.strokeStyle =
           wVal >= 0
             ? `rgba(63, 185, 80, ${Math.min(0.7, s * 0.62) * g3})`
@@ -1133,12 +1324,11 @@ function drawNetworkScene(run, waveProgress = 1) {
         netCtx.lineWidth = Math.min(3.8, s * 1.8 * strokeBoost);
         netCtx.beginPath();
         netCtx.moveTo(h2X, h2Ys[k]);
-        netCtx.lineTo(outX, outYs[m]);
+        netCtx.lineTo(outX, outYs[dispIdx]);
         netCtx.stroke();
-      }
+      });
     }
 
-    // H1 & H2 neuron dots (unactivated dots are even more visible in Full Mesh)
     h1Ys.forEach((ny, j) => {
       const active = a1[j] > 0;
       const norm = active ? Math.min(1, a1[j] / maxA1) : 0;
@@ -1168,16 +1358,14 @@ function drawNetworkScene(run, waveProgress = 1) {
     });
   }
 
-  // Headers & labels
   netCtx.fillStyle = "#8b949e";
   netCtx.font = "10px ui-monospace, monospace";
   netCtx.textAlign = "center";
   netCtx.fillText("16×16", inputCenterX, 11);
   netCtx.fillText(h1Label, h1X, 11);
   netCtx.fillText(h2Label, h2X, 11);
-  netCtx.fillText("Out", outX + 18, 11);
+  netCtx.fillText(probs.length > 12 ? "Top 10" : "Out", outX + 18, 11);
 
-  // Strict 1:1 square 16x16 input cells
   const cell = gridBox / GRID_SIZE;
   const topY = (cssH - gridBox) / 2;
   const leftX = inputCenterX - gridBox / 2;
@@ -1194,9 +1382,9 @@ function drawNetworkScene(run, waveProgress = 1) {
     }
   }
 
-  // Output layer dots & percentages
   netCtx.textAlign = "left";
-  outYs.forEach((ny, m) => {
+  displayOutIndices.forEach((m, dispIdx) => {
+    const ny = outYs[dispIdx];
     const p = probs[m];
     const baseR = 3.0 + p * 2.8;
     netCtx.beginPath();
@@ -1237,10 +1425,13 @@ function playThinkingAnimation(run, onComplete) {
 }
 
 function renderAllSteps(run) {
+  const model = getActiveModel();
+  if (!model || !run) return;
   drawNetworkScene(run, 1);
 
   const { x, z1, a1, z2, a2, logits, probs, ranked, inkSum } = run;
-  const { W1, b1, W2, b2, b3, labels } = modelData;
+  const { b1, b2, b3, labels } = model;
+  const outCount = labels.length;
 
   const activePixels = x.filter((v) => v > 0.05).length;
   const topPixels = x
@@ -1277,7 +1468,7 @@ function renderAllSteps(run) {
   mathAllSteps.innerHTML = `
     <div class="step-block">
       <h3 class="step-heading">1. Input Normalization (16×16 → ℝ²⁵⁶)</h3>
-      <p class="step-explain">Center square cropped, mass-centered, and peak-scaled to [0, 1]. Active: <strong>${activePixels}/256</strong> (mass ${inkSum.toFixed(1)}).</p>
+      <p class="step-explain">Character box cropped, mass-centered, and peak-scaled to [0, 1]. Active: <strong>${activePixels}/256</strong> (mass ${inkSum.toFixed(1)}).</p>
       <div class="latex-render">${renderLatex("\\mathbf{x} = \\frac{\\mathbf{x}_{\\text{raw}}}{\\max_i x_{\\text{raw},i}} \\in [0, 1]^{256}")}</div>
       <div class="typed-formula">Typed: x = x_raw / max(x_raw) in [0, 1]^256</div>
       <div class="code-line">X = np.where(max_vals &gt; 0, X / max_vals, 0.0)</div>
@@ -1303,14 +1494,65 @@ function renderAllSteps(run) {
     </div>
 
     <div class="step-block">
-      <h3 class="step-heading">4. Output Logits &amp; Softmax (${a2.length} → 10)</h3>
-      <p class="step-explain">${renderInlineMath("Maps ${a2.length} features to logits $\\mathbf{z}^{(3)}$ and normalizes exponentials into probabilities.")}</p>
-      <div class="latex-render">${renderLatex("P(y = m \\mid \\mathbf{x}; \\theta) = \\frac{\\exp(z_m^{(3)})}{\\sum_{j=0}^{9} \\exp(z_j^{(3)})}")}</div>
+      <h3 class="step-heading">4. Output Logits &amp; Softmax (${a2.length} → ${outCount})</h3>
+      <p class="step-explain">${renderInlineMath(`Maps ${a2.length} features to ${outCount} logits $\\mathbf{z}^{(3)}$ and normalizes exponentials into probabilities.`)}</p>
+      <div class="latex-render">${renderLatex(`P(y = m \\mid \\mathbf{x}; \\theta) = \\frac{\\exp(z_m^{(3)})}{\\sum_{j=0}^{${outCount - 1}} \\exp(z_j^{(3)})}`)}</div>
       <div class="typed-formula">Typed: P(y = m) = exp(z3_m) / sum_j exp(z3_j)</div>
       <div class="code-line">logits = a2 @ W3 + b3;  probs = softmax(logits)</div>
       <ul class="calc-bullets">${top3Out}</ul>
     </div>
   `;
+}
+
+function inspectSegment(segIdx) {
+  const seg = lastSegments[segIdx];
+  const model = getActiveModel();
+  if (!seg || seg.isSpace || !seg.run || !model) return;
+
+  selectedSegmentIdx = segIdx;
+  lastRun = seg.run;
+  redrawDisplayCanvas();
+  renderPreview16x16(seg.run.x);
+
+  const top1 = seg.run.ranked[0];
+  previewHeading.textContent = `Normalized 16×16 Input (Char: "${top1.label}")`;
+  renderProbBars(seg.run, model.labels, top1.label, false);
+
+  document.querySelectorAll(".char-chip").forEach((el) => {
+    el.classList.toggle("selected", Number(el.dataset.segIdx) === segIdx);
+  });
+
+  playThinkingAnimation(lastRun, () => {
+    thinkingStatus.textContent = `Inspecting "${top1.label}" — ${lastRun.a1.filter((v) => v > 0).length}/${lastRun.a1.length} H1 & ${lastRun.a2.filter((v) => v > 0).length}/${lastRun.a2.length} H2 active.`;
+    renderAllSteps(lastRun);
+  });
+}
+
+function renderSequenceStrip() {
+  sequenceStrip.innerHTML = "";
+  sequenceStripWrap.classList.remove("hidden");
+
+  lastSegments.forEach((seg, idx) => {
+    if (seg.isSpace) {
+      const sp = document.createElement("span");
+      sp.className = "space-pill";
+      sp.textContent = "SPACE";
+      sequenceStrip.appendChild(sp);
+      return;
+    }
+
+    const top1 = seg.run.ranked[0];
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `char-chip ${idx === selectedSegmentIdx ? "selected" : ""}`;
+    btn.dataset.segIdx = String(idx);
+    btn.innerHTML = `
+      <span class="chip-char">${top1.label}</span>
+      <span class="chip-conf">${(top1.prob * 100).toFixed(0)}%</span>
+    `;
+    btn.addEventListener("click", () => inspectSegment(idx));
+    sequenceStrip.appendChild(btn);
+  });
 }
 
 replayAnimBtn.addEventListener("click", () => {
@@ -1323,58 +1565,135 @@ replayAnimBtn.addEventListener("click", () => {
 clearBtn.addEventListener("click", clearCanvas);
 
 submitBtn.addEventListener("click", () => {
-  if (!modelData) {
-    guessOutput.innerHTML = "Model weights are still loading—please wait a moment.";
-    return;
-  }
-
-  const { grid, inkSum } = extractCenteredSquare16x16();
-
-  if (strokeCount === 0 || inkSum < 1.0) {
-    resetInspector();
+  const model = getActiveModel();
+  if (!model) {
     guessOutput.innerHTML =
-      "<strong>Empty active square:</strong> Draw a digit (0–9) inside the center square before submitting.";
+      recognitionMode === "alnum"
+        ? "36-class model not loaded yet—run <code>python train_alnum.py</code> first."
+        : "Model weights are still loading—please wait a moment.";
     return;
   }
 
-  const forward = predictForward(grid, modelData);
-  const check = classifyWithDoodleGuard(inkSum, forward);
-  const top1 = forward.ranked[0];
+  if (recognitionMode === "digit") {
+    const { grid, inkSum } = extractRegion16x16(ACTIVE_X, ACTIVE_Y, ACTIVE_SIZE, ACTIVE_SIZE, 16);
+    renderPreview16x16(grid);
 
-  lastRun = { ...forward, inkSum };
-  replayAnimBtn.disabled = false;
-  guessOutput.classList.remove("doodle");
-  guessOutput.innerHTML = "<em>Thinking through neural pathways…</em>";
-
-  playThinkingAnimation(lastRun, () => {
-    thinkingStatus.textContent = `Done — ${lastRun.a1.filter((v) => v > 0).length}/${lastRun.a1.length} H1 & ${lastRun.a2.filter((v) => v > 0).length}/${lastRun.a2.length} H2 active.`;
-    guessOutput.classList.toggle("doodle", check.isDoodle);
-
-    if (check.isDoodle) {
-      guessOutput.innerHTML = `
-        <strong>Doodle or scribble</strong> — ${check.reason}
-        <br /><small>Tentative guess: "${top1.label}" (${(top1.prob * 100).toFixed(1)}%)</small>
-      `;
-    } else {
-      const top3 = forward.ranked
-        .slice(0, 3)
-        .map((item) => `${item.label}: ${(item.prob * 100).toFixed(1)}%`)
-        .join(" · ");
-
-      guessOutput.innerHTML = `
-        <strong>AI Guess: ${top1.label}</strong> (${(top1.prob * 100).toFixed(1)}% confidence)
-        <br /><small>Top 3: ${top3}</small>
-      `;
+    if (strokeCount === 0 || inkSum < 1.0) {
+      resetInspector();
+      guessOutput.innerHTML =
+        "<strong>Empty active square:</strong> Draw a digit (0–9) inside the center square before submitting.";
+      return;
     }
 
-    renderProbBars(forward.probs, modelData.labels, top1.label, check.isDoodle);
-    renderAllSteps(lastRun);
+    const forward = predictForward(grid, model);
+    const check = classifyWithDoodleGuard(inkSum, forward);
+    const top1 = forward.ranked[0];
+
+    lastRun = { ...forward, inkSum };
+    replayAnimBtn.disabled = false;
+    guessOutput.classList.remove("doodle");
+    guessOutput.innerHTML = "<em>Thinking through neural pathways…</em>";
+
+    playThinkingAnimation(lastRun, () => {
+      thinkingStatus.textContent = `Done — ${lastRun.a1.filter((v) => v > 0).length}/${lastRun.a1.length} H1 & ${lastRun.a2.filter((v) => v > 0).length}/${lastRun.a2.length} H2 active.`;
+      guessOutput.classList.toggle("doodle", check.isDoodle);
+
+      if (check.isDoodle) {
+        guessOutput.innerHTML = `
+          <strong>Doodle or scribble</strong> — ${check.reason}
+          <br /><small>Tentative guess: "${top1.label}" (${(top1.prob * 100).toFixed(1)}%)</small>
+        `;
+      } else {
+        const top3 = forward.ranked
+          .slice(0, 3)
+          .map((item) => `${item.label}: ${(item.prob * 100).toFixed(1)}%`)
+          .join(" · ");
+
+        guessOutput.innerHTML = `
+          <strong>AI Guess: ${top1.label}</strong> (${(top1.prob * 100).toFixed(1)}% confidence)
+          <br /><small>Top 3: ${top3}</small>
+        `;
+      }
+
+      previewHeading.textContent = "Normalized 16×16 Input";
+      renderProbBars(forward, model.labels, top1.label, check.isDoodle);
+      renderAllSteps(lastRun);
+    });
+    return;
+  }
+
+  // ---------- MULTI-CHARACTER (0–9, A–Z) MODE ----------
+  const tokens = segmentCharactersOnCanvas();
+  if (strokeCount === 0 || tokens.length === 0) {
+    resetInspector();
+    guessOutput.innerHTML =
+      "<strong>Empty canvas:</strong> Write one or more characters (0–9, A–Z) left-to-right before submitting.";
+    return;
+  }
+
+  let assembledText = "";
+  let firstCharIdx = -1;
+  let confSum = 0;
+  let charCount = 0;
+
+  lastSegments = tokens.map((tok, idx) => {
+    if (tok.isSpace) {
+      assembledText += " ";
+      return { isSpace: true };
+    }
+
+    const { minX, minY, maxX, maxY } = tok.box;
+    const pad = Math.max(8, Math.round(Math.max(maxX - minX, maxY - minY) * 0.14));
+    const sx = Math.max(0, minX - pad);
+    const sy = Math.max(0, minY - pad);
+    const sw = Math.min(inkCanvas.width - sx, maxX - minX + pad * 2);
+    const sh = Math.min(inkCanvas.height - sy, maxY - minY + pad * 2);
+
+    const { grid, inkSum } = extractRegion16x16(sx, sy, sw, sh, 2);
+    const forward = predictForward(grid, model);
+    const run = { ...forward, inkSum };
+    const top1 = forward.ranked[0];
+
+    assembledText += top1.label;
+    confSum += top1.prob;
+    charCount += 1;
+    if (firstCharIdx === -1) firstCharIdx = idx;
+
+    return { isSpace: false, box: tok.box, run };
   });
+
+  if (firstCharIdx === -1) {
+    resetInspector();
+    return;
+  }
+
+  const avgConf = ((confSum / Math.max(1, charCount)) * 100).toFixed(1);
+  replayAnimBtn.disabled = false;
+  guessOutput.classList.remove("doodle");
+  guessOutput.innerHTML = `
+    <strong>AI Read: "${assembledText}"</strong> (${charCount} character${charCount === 1 ? "" : "s"} · ${avgConf}% avg confidence)
+    <br /><small>Click any character card below to inspect its 16×16 grid, pathways, and math.</small>
+  `;
+
+  selectedSegmentIdx = firstCharIdx;
+  renderSequenceStrip();
+  inspectSegment(firstCharIdx);
 });
 
 window.addEventListener("resize", syncNetCanvasResolution);
 syncNetCanvasResolution();
-syncResetZoomButton();
 syncVizModeButton();
+syncResetZoomButton();
 redrawDisplayCanvas();
-loadModel();
+
+ensureModelLoaded("digit")
+  .then(() => {
+    updateArchTag();
+    guessOutput.innerHTML =
+      'Model ready — draw a digit (<strong>0–9</strong>) in the center square and click <strong>Submit</strong>.';
+  })
+  .catch((err) => {
+    console.error("Failed to load model/weights.json:", err);
+    guessOutput.innerHTML =
+      '<strong>Model not loaded:</strong> Make sure <code>model/weights.json</code> is served over HTTP or GitHub Pages.';
+  });

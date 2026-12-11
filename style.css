@@ -719,3 +719,133 @@ body {
     height: 128px;
   }
 }
+
+/* ---------- PHASE 2A: MODE SWITCHER & MULTI-CHAR SEQUENCE STRIP ---------- */
+.sidebar-top-bar {
+  flex-wrap: wrap;
+  padding: 12px 16px;
+}
+
+.sidebar-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mini-btn {
+  padding: 4px 8px;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.mini-btn.mode-textbook {
+  color: #a78bfa;
+  border-color: rgba(167, 139, 250, 0.45);
+}
+
+.mini-btn.mode-full {
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
+.mode-switcher {
+  display: inline-flex;
+  background: var(--bg-elev);
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  padding: 3px;
+  gap: 4px;
+}
+
+.mode-pill {
+  background: transparent;
+  color: var(--text-dim);
+  border: none;
+  border-radius: 5px;
+  padding: 5px 11px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.mode-pill:hover {
+  color: var(--text-main);
+}
+
+.mode-pill.active {
+  background: var(--accent-bg);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.4);
+}
+
+.hidden {
+  display: none !important;
+}
+
+.sequence-strip-wrap {
+  padding: 14px 0 16px;
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.sequence-strip-header {
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+  margin-bottom: 10px;
+}
+
+.sequence-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.char-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 54px;
+  padding: 7px 10px;
+  background: var(--bg-elev);
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  color: var(--text-main);
+  font-family: var(--font-mono);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.1s ease;
+}
+
+.char-chip:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.char-chip.selected {
+  background: var(--accent-bg);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.char-chip .chip-char {
+  font-size: 1.25rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.char-chip .chip-conf {
+  font-size: 0.72rem;
+  color: var(--text-dim);
+  margin-top: 2px;
+}
+
+.space-pill {
+  padding: 6px 10px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--text-mute);
+}

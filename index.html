@@ -25,11 +25,11 @@
         <div class="pinned-viz">
           <div class="section-heading-row">
             <h2>Network Flow</h2>
-            <span class="arch-tag">(Version: 3.5) 256→512→256→10</span>
+            <span id="archTag" class="arch-tag">256→1024→512→10</span>
           </div>
           <canvas id="netCanvas" width="380" height="250" aria-label="Neural network visualization"></canvas>
           <p id="thinkingStatus" class="status-line">
-            Idle — draw in the center square and click Submit.
+            Idle — draw in the canvas and click Submit.
           </p>
         </div>
       </div>
@@ -39,7 +39,7 @@
           <h2>Math &amp; Code</h2>
           <div id="mathAllSteps" class="steps-stack">
             <p class="muted-copy">
-              Submit a single digit (<strong>0–9</strong>) to view all four steps with LaTeX formulas and code.
+              Submit a character or word to view all four steps with LaTeX formulas and code.
             </p>
           </div>
         </section>
@@ -51,15 +51,18 @@
       <header class="topbar">
         <div class="topbar-title-row">
           <h1>Handwriting NN Lab</h1>
-          <span class="badge-flat">16×16 MNIST · 0–9 + Doodle Guard</span>
+          <div class="mode-switcher" role="group" aria-label="Recognition Mode">
+            <button type="button" id="modeDigitBtn" class="mode-pill active" data-mode="digit">Single Digit (0–9)</button>
+            <button type="button" id="modeAlnumBtn" class="mode-pill" data-mode="alnum">Multi-Char (0–9, A–Z)</button>
+          </div>
         </div>
-        <p class="topbar-desc">
+        <p id="topbarDesc" class="topbar-desc">
           Draw a single digit (<strong>0–9</strong>) inside the highlighted <strong>center square</strong> of the canvas,
           then click <strong>Submit</strong>. Non-digits or messy strokes are flagged as a <strong>doodle or scribble</strong>.
         </p>
-        <p class="topbar-rules">
+        <p id="topbarRules" class="topbar-rules">
           <strong>Rules &amp; Limits:</strong> Use bold strokes so details survive 16×16 scaling · Outer left/right margins
-          are outside the active square and ignored · Letters, multi-character strings, and sentences come in a later phase.
+          are outside the active square and ignored.
         </p>
       </header>
 
@@ -116,13 +119,21 @@
           Draw a digit (<strong>0–9</strong>) in the center square above and click <strong>Submit</strong>.
         </div>
 
+        <!-- Character Sequence Strip (Shown in Multi-Char Mode) -->
+        <div id="sequenceStripWrap" class="sequence-strip-wrap hidden">
+          <div class="sequence-strip-header">
+            <span>DETECTED CHARACTERS (CLICK TO INSPECT PATHWAYS &amp; MATH)</span>
+          </div>
+          <div id="sequenceStrip" class="sequence-strip"></div>
+        </div>
+
         <div class="output-details">
           <div class="detail-col">
-            <h3>Normalized 16×16 Input</h3>
+            <h3 id="previewHeading">Normalized 16×16 Input</h3>
             <canvas id="previewCanvas" width="128" height="128" aria-label="Normalized 16x16 input"></canvas>
           </div>
           <div class="detail-col grow">
-            <h3>Class Probabilities</h3>
+            <h3 id="probHeading">Class Probabilities (Top Predictions)</h3>
             <div id="probBars" class="prob-bars">
               <span class="muted-copy">No prediction yet.</span>
             </div>
