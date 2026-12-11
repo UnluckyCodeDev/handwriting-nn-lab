@@ -1,6 +1,7 @@
 import json
 import math
 import random
+import time
 from pathlib import Path
 
 import numpy as np
@@ -358,7 +359,22 @@ def get_preds(model: nn.Module, X: np.ndarray, device: torch.device, batch_size:
     return np.concatenate(preds, axis=0)
 
 
+def format_duration(seconds: float) -> str:
+    total_minutes = int(round(seconds / 60.0))
+    days, rem_minutes = divmod(total_minutes, 24 * 60)
+    hours, minutes = divmod(rem_minutes, 60)
+
+    parts = []
+    if days > 0:
+        parts.append(f"{days}d")
+    if hours > 0 or days > 0:
+        parts.append(f"{hours}hr")
+    parts.append(f"{minutes}min")
+    return " ".join(parts)
+
+
 def main():
+    train_start = time.perf_counter()
     set_seed(42)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
@@ -491,6 +507,8 @@ def main():
         json.dump(payload, f)
 
     print(f"Saved 36-class weights to {out_path} ({out_path.stat().st_size / (1024*1024):.2f} MB)")
+    elapsed_str = format_duration(time.perf_counter() - train_start)
+    print(f"Training duration: {elapsed_str}")
 
 
 if __name__ == "__main__":

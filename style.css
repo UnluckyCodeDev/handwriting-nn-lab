@@ -849,3 +849,28 @@ body {
   font-size: 0.74rem;
   color: var(--text-mute);
 }
+
+/* ---------- UNDO / REDO HISTORY BUTTONS ---------- */
+.rail-history-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.rail-btn.history {
+  background: var(--bg-elev);
+  color: var(--text-main);
+  border: 1px solid var(--line-strong);
+  padding: 8px 10px;
+  font-size: 0.84rem;
+}
+
+.rail-btn.history:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.rail-btn.history:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}

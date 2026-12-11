@@ -18,6 +18,8 @@ const brushSizeValue = document.getElementById("brushSizeValue");
 const toolSelect = document.getElementById("toolSelect");
 const clearBtn = document.getElementById("clearBtn");
 const submitBtn = document.getElementById("submitBtn");
+const undoBtn = document.getElementById("undoBtn");
+const redoBtn = document.getElementById("redoBtn");
 const vizModeBtn = document.getElementById("vizModeBtn");
 const resetZoomBtn = document.getElementById("resetZoomBtn");
 const replayAnimBtn = document.getElementById("replayAnimBtn");
@@ -75,6 +77,58 @@ let lastPointerType = "none";
 let lastPoint = null;
 let hoverPoint = null;
 let hoverPressure = 0.5;
+
+const MAX_HISTORY_STEPS = 40;
+let undoStack = []; // [{ imageData, strokeCount }]
+let redoStack = []; // [{ imageData, strokeCount }]
+
+function syncHistoryButtons() {
+  undoBtn.disabled = undoStack.length === 0;
+  redoBtn.disabled = redoStack.length === 0;
+}
+
+function pushUndoSnapshot() {
+  const snapshot = {
+    imageData: inkCtx.getImageData(0, 0, inkCanvas.width, inkCanvas.height),
+    strokeCount,
+  };
+  undoStack.push(snapshot);
+  if (undoStack.length > MAX_HISTORY_STEPS) {
+    undoStack.shift();
+  }
+  redoStack = [];
+  syncHistoryButtons();
+}
+
+function undoLastStroke() {
+  if (undoStack.length === 0 || isDrawing) return;
+  redoStack.push({
+    imageData: inkCtx.getImageData(0, 0, inkCanvas.width, inkCanvas.height),
+    strokeCount,
+  });
+
+  const prev = undoStack.pop();
+  inkCtx.putImageData(prev.imageData, 0, 0);
+  strokeCount = prev.strokeCount;
+  updateMeta();
+  syncHistoryButtons();
+  redrawDisplayCanvas();
+}
+
+function redoLastStroke() {
+  if (redoStack.length === 0 || isDrawing) return;
+  undoStack.push({
+    imageData: inkCtx.getImageData(0, 0, inkCanvas.width, inkCanvas.height),
+    strokeCount,
+  });
+
+  const next = redoStack.pop();
+  inkCtx.putImageData(next.imageData, 0, 0);
+  strokeCount = next.strokeCount;
+  updateMeta();
+  syncHistoryButtons();
+  redrawDisplayCanvas();
+}
 
 let lastRun = null;
 let lastSegments = []; // [{ box, isSpace, run, index }]
@@ -422,6 +476,9 @@ function clearCanvas() {
 
   previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
   strokeCount = 0;
+  undoStack = [];
+  redoStack = [];
+  syncHistoryButtons();
   lastPointerType = "none";
   lastPoint = null;
   updateMeta();
@@ -598,6 +655,7 @@ drawCanvas.addEventListener("pointerdown", (event) => {
   event.preventDefault();
   drawCanvas.setPointerCapture(event.pointerId);
 
+  pushUndoSnapshot();
   isDrawing = true;
   lastPointerType = event.pointerType || "unknown";
   hoverPressure = event.pressure > 0 ? event.pressure : 0.5;
@@ -1563,6 +1621,21 @@ replayAnimBtn.addEventListener("click", () => {
 });
 
 clearBtn.addEventListener("click", clearCanvas);
+undoBtn.addEventListener("click", undoLastStroke);
+redoBtn.addEventListener("click", redoLastStroke);
+
+window.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+    const key = event.key.toLowerCase();
+    if (key === "z" && !event.shiftKey) {
+      event.preventDefault();
+      undoLastStroke();
+    } else if (key === "y" || (key === "z" && event.shiftKey)) {
+      event.preventDefault();
+      redoLastStroke();
+    }
+  }
+});
 
 submitBtn.addEventListener("click", () => {
   const model = getActiveModel();
